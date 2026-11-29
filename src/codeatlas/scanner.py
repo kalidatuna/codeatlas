@@ -488,7 +488,9 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
             if name not in by_name:
                 continue
             real = parsed.aliases.get(name, name)
-            local = [m for m in by_file_and_name.get((rel_posix, real), ()) if m.kind in _BARE_KINDS]
+            # Same-file match of any callable kind: a method passed by name inside its class body
+            # (`cmd.autocomplete("x")(_complete)`) is a reference too.
+            local = [m for m in by_file_and_name.get((rel_posix, real), ()) if m.kind != "class"]
             if local:
                 # Several same-named local helpers (`decorator`, `wrapper`): keep them all alive.
                 referenced.update(m.id for m in local)

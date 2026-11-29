@@ -69,6 +69,29 @@ def _blank(txt: str) -> str:
     return "\n".join(" " * len(part) for part in txt.split("\n"))
 
 
+def _blank_template_text(tpl: str) -> str:
+    """Blank a template literal's text but keep the code inside `${...}` (calls live there)."""
+    out: list[str] = []
+    i, n = 0, len(tpl)
+    while i < n:
+        if tpl.startswith("${", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if tpl[j] == "{":
+                    depth += 1
+                elif tpl[j] == "}":
+                    depth -= 1
+                j += 1
+            expr = tpl[i + 2 : j - 1]
+            out.append("  " + _strip_comments_and_strings(expr) + " ")
+            i = j
+        else:
+            ch = tpl[i]
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+    return "".join(out)
+
+
 def _regex_allowed_at(code: str, idx: int) -> bool:
     """A "/" starts a regex literal (not a division) when an expression is expected here."""
     j = idx - 1
@@ -99,7 +122,11 @@ def _strip_comments_and_strings(code: str) -> str:
             pos = start + 1
             continue
         out.append(code[pos:start])
-        out.append(_blank(m.group(0)))
+        token = m.group(0)
+        if token.startswith("`") and "${" in token:
+            out.append(_blank_template_text(token))  # keep `${expr}` code, blank the literal text
+        else:
+            out.append(_blank(token))
         pos = m.end()
 
 

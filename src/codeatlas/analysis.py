@@ -530,6 +530,14 @@ def compute_impact(
             affected_entrypoints.append(entry)
 
     impacted_symbols.sort(key=lambda item: (item["hop"], -item["fan_in"], item["id"]))
+    risk = assess_risk(
+        changed_symbols=len(seed_nodes),
+        impacted_symbols=len(impacted_symbols),
+        impacted_files=len(impacted_files_set),
+        entrypoints=len(affected_entrypoints),
+        tests=len(affected_tests),
+        max_changed_fan_in=max((n.fan_in for n in seed_nodes.values()), default=0),
+    )
     affected_entrypoints.sort(key=lambda item: (item["hop"], item["id"]))
     affected_tests.sort(key=lambda item: (item["hop"], item["id"]))
 
@@ -551,6 +559,7 @@ def compute_impact(
         "impacted_files": sorted(impacted_files_set),
         "affected_entrypoints": affected_entrypoints,
         "affected_tests": affected_tests,
+        "risk": risk,
         "summary": {
             "changed_file_count": len(matched_files),
             "changed_symbol_count": len(seed_nodes),
@@ -563,12 +572,64 @@ def compute_impact(
     }
 
 
+def assess_risk(
+    changed_symbols: int,
+    impacted_symbols: int,
+    impacted_files: int,
+    entrypoints: int,
+    tests: int,
+    max_changed_fan_in: int,
+) -> dict[str, Any]:
+    """Summarise how risky a change is from its blast radius (LOW / MEDIUM / HIGH / CRITICAL).
+
+    Deliberately simple and explainable: every point comes with a human-readable reason.
+    """
+    score = 0
+    reasons: list[str] = []
+    if impacted_symbols >= 50:
+        score += 3
+        reasons.append(f"{impacted_symbols} upstream callers are affected")
+    elif impacted_symbols >= 15:
+        score += 2
+        reasons.append(f"{impacted_symbols} upstream callers are affected")
+    elif impacted_symbols >= 4:
+        score += 1
+        reasons.append(f"{impacted_symbols} upstream callers are affected")
+    if impacted_files >= 15:
+        score += 2
+        reasons.append(f"the change reaches {impacted_files} files")
+    elif impacted_files >= 6:
+        score += 1
+        reasons.append(f"the change reaches {impacted_files} files")
+    if entrypoints >= 5:
+        score += 2
+        reasons.append(f"{entrypoints} entrypoints (handlers, commands, public API) depend on it")
+    elif entrypoints >= 1:
+        score += 1
+        reasons.append(f"{entrypoints} entrypoint(s) depend on it")
+    if max_changed_fan_in >= 20:
+        score += 2
+        reasons.append(f"a changed symbol is a hub called from {max_changed_fan_in} places")
+    elif max_changed_fan_in >= 8:
+        score += 1
+        reasons.append(f"a changed symbol is called from {max_changed_fan_in} places")
+    if changed_symbols and tests == 0:
+        score += 2
+        reasons.append("no test reaches the changed code")
+    level = "LOW" if score <= 1 else "MEDIUM" if score <= 3 else "HIGH" if score <= 6 else "CRITICAL"
+    if not changed_symbols:
+        level, reasons = "NONE", ["no analysed symbols changed"]
+    return {"level": level, "score": score, "reasons": reasons}
+
+
 def format_impact_markdown(impact: dict[str, Any]) -> str:
     """Format blast-radius analysis for PR comments or Markdown summaries."""
     s = impact["summary"]
     lines = [
         "### CodeAtlas Change Impact (Blast Radius)",
         "",
+        f"- **Risk:** **{impact['risk']['level']}**"
+        + (f" ({'; '.join(impact['risk']['reasons'])})" if impact.get("risk", {}).get("reasons") else ""),
         f"- **Source:** `{impact['source']}`",
         f"- **Changed Files:** {s['changed_file_count']} | **Direct Symbols:** {s['changed_symbol_count']} | "
         f"**Upstream Impacted Symbols:** {s['impacted_symbol_count']} | **Entrypoints Affected:** {s['entrypoint_count']} | "
@@ -595,6 +656,7 @@ def format_impact_text(impact: dict[str, Any]) -> str:
     lines = [
         f"CodeAtlas Impact ({impact['source']})",
         "-" * 60,
+        f"Risk: {impact['risk']['level']}" + (f"  ({'; '.join(impact['risk']['reasons'])})" if impact['risk']['reasons'] else ""),
         (
             f"Changed Files: {s['changed_file_count']}  |  Direct Symbols: {s['changed_symbol_count']}  |  "
             f"Upstream Callers: {s['impacted_symbol_count']}  |  Entrypoints: {s['entrypoint_count']}  |  "

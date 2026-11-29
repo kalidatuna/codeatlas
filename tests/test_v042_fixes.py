@@ -417,3 +417,52 @@ def test_framework_hooks_and_name_references_are_not_dead(tmp_path: Path) -> Non
         assert alive not in dead, alive
     assert "_helper_never_used" in dead
     assert "pb2.py" not in {f.path for f in graph.files}
+
+
+def test_risk_score_levels_and_reasons(tmp_path: Path) -> None:
+    from codeatlas.analysis import assess_risk
+
+    assert assess_risk(1, 0, 1, 0, 3, 0)["level"] == "LOW"
+    high = assess_risk(1, 60, 20, 6, 0, 30)
+    assert high["level"] == "CRITICAL" and any("no test" in r for r in high["reasons"])
+    assert assess_risk(0, 0, 0, 0, 0, 0)["level"] == "NONE"
+
+    repo = _git_repo(tmp_path)
+    impact = compute_impact(scan_directory(repo), symbol_queries=["a"], use_git=False)
+    assert impact["risk"]["level"] in {"LOW", "MEDIUM"}
+
+
+def test_init_writes_baseline_config_with_layer_rules(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "src" / "ui").mkdir(parents=True)
+    (repo / "src" / "db").mkdir(parents=True)
+    (repo / "src" / "ui" / "page.py").write_text("def show():\n    pass\n", encoding="utf-8")
+    (repo / "src" / "db" / "store.py").write_text("def load():\n    pass\n", encoding="utf-8")
+    assert main(["init", str(repo)]) == 0
+    cfg = (repo / ".codeatlas.toml").read_text(encoding="utf-8")
+    assert 'from = "src/ui/*"' in cfg and 'forbid = "src/db/*"' in cfg and "max_cycles = 0" in cfg
+    assert main(["init", str(repo)]) == 1  # no silent overwrite
+    assert main(["check", str(repo)]) == 0  # generated config passes on the repo it was made from
+
+
+def test_card_and_story_exports(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    for fmt, size in (("card", 'width="1200" height="630"'), ("story", 'width="1080" height="1920"')):
+        out = tmp_path / f"{fmt}.svg"
+        assert main(["export", str(repo), "--format", fmt, "--title", "demo<&>", "-o", str(out)]) == 0
+        svg = out.read_text(encoding="utf-8")
+        assert svg.startswith("<svg") and size in svg and "demo&lt;&amp;&gt;" in svg
+
+
+def test_js_calls_inside_template_literals_are_edges(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "page.js").write_text(
+        "function badge(x) { return x; }\n"
+        "function card(s) {\n  return `<div class=\"{\">${badge(s.name)} and ${s.ok ? `${badge(1)}` : ''}</div>`;\n}\n"
+        "card({});\n",
+        encoding="utf-8",
+    )
+    graph = scan_directory(repo)
+    assert ("page.js::card", "page.js::badge") in _edges(graph)
+    assert graph.nodes[0].end_line == 1 and next(n for n in graph.nodes if n.name == "card").end_line == 4

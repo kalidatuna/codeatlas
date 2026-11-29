@@ -255,6 +255,7 @@ class CodeAtlasMCPServer:
                 "new_rule_violations": [v["message"] for v in diff["new_rule_violations"]],
                 "added_symbols": diff["added_symbols"],
                 "removed_symbols": diff["removed_symbols"],
+                "risk": impact["risk"],
                 "blast_radius": {
                     "changed_files": impact["changed_files"],
                     "impacted_symbols": [s["id"] for s in impact["impacted_symbols"][:30]],

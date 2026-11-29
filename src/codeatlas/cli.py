@@ -29,7 +29,8 @@ from .analysis import (
 from .mcp_server import serve_mcp_stdio
 from .scanner import scan_directory
 from .server import serve_graph
-from .site import export_site, render_badge
+from .init_config import render_config, suggest_rules, write_config
+from .site import export_site, render_badge, render_card
 
 
 def _print_summary(root: Path) -> int:
@@ -91,6 +92,8 @@ def _handle_export(
         return 0
     if normalized == "badge":
         rendered = render_badge(graph.stats()["health_score"])
+    elif normalized in {"card", "story"}:
+        rendered = render_card(graph, title=title, vertical=normalized == "story")
     elif normalized == "mermaid":
         rendered = graph.to_mermaid()
     elif normalized == "html":
@@ -130,9 +133,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("path", nargs="?", default=".", help="Target repository path (default: .)")
     p_export.add_argument(
         "--format",
-        choices=("json", "mermaid", "mmd", "html", "markdown", "md", "site", "badge"),
+        choices=("json", "mermaid", "mmd", "html", "markdown", "md", "site", "badge", "card", "story"),
         default="json",
-        help="Output format (site = interactive static site for GitHub Pages, badge = SVG health badge)",
+        help=(
+            "Output format (site = interactive static site for GitHub Pages, badge = SVG health badge, "
+            "card = 1200x630 share image, story = 1080x1920 vertical image)"
+        ),
     )
     p_export.add_argument("-o", "--output", default=None, help="Output file path (prints to stdout if omitted)")
     p_export.add_argument("--title", default=None, help="Site title (default: repository folder name)")
@@ -175,6 +181,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--fail-on-new-cycles", action="store_true", help="Exit 2 if new circular dependencies were introduced")
     p_diff.add_argument("--fail-on-health-drop", action="store_true", help="Exit 2 if health score decreased")
 
+    p_init = sub.add_parser("init", help="Write a starter .codeatlas.toml tuned to this repository.")
+    p_init.add_argument("path", nargs="?", default=".", help="Target repository path (default: .)")
+    p_init.add_argument("--force", action="store_true", help="Overwrite an existing .codeatlas.toml")
+    p_init.add_argument("--print", dest="print_only", action="store_true", help="Print the config instead of writing it")
+
     p_mcp = sub.add_parser("mcp", help="Start a zero-dependency stdio MCP server for AI coding agents.")
     p_mcp.add_argument(
         "path",
@@ -188,7 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    known_cmds = {"scan", "serve", "export", "impact", "check", "diff", "mcp"}
+    known_cmds = {"scan", "serve", "export", "impact", "check", "diff", "mcp", "init"}
     if raw_argv and not raw_argv[0].startswith("-") and raw_argv[0] not in known_cmds:
         raw_argv = ["scan", *raw_argv]
 
@@ -319,6 +330,19 @@ def main(argv: list[str] | None = None) -> int:
         return 2 if failed else 0
     if args.command == "mcp":
         return serve_mcp_stdio(target)
+    if args.command == "init":
+        graph = scan_directory(target)
+        if args.print_only:
+            print(render_config(graph))
+            return 0
+        path, written = write_config(graph, target, force=args.force)
+        if not written:
+            print(f"{path} already exists (use --force to overwrite, --print to preview).", file=sys.stderr)
+            return 1
+        rules = suggest_rules(graph)
+        print(f"Wrote {path} with today's baseline" + (f" and {len(rules)} suggested boundary rule(s)." if rules else "."))
+        print("Next: codeatlas check .   (or in CI: codeatlas check . --baseline origin/main)")
+        return 0
     if args.command == "serve":
         graph = scan_directory(target)
         try:

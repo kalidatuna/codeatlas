@@ -98,6 +98,20 @@
     return { nodes, edges: data.file_edges || [] };
   }
 
+  // Mirrors analysis.assess_risk.
+  function assessRisk(changed, impacted, files, entrypoints, tests, maxFanIn) {
+    let score = 0;
+    const reasons = [];
+    if (impacted >= 4) { score += impacted >= 50 ? 3 : impacted >= 15 ? 2 : 1; reasons.push(`${impacted} upstream callers are affected`); }
+    if (files >= 6) { score += files >= 15 ? 2 : 1; reasons.push(`the change reaches ${files} files`); }
+    if (entrypoints >= 1) { score += entrypoints >= 5 ? 2 : 1; reasons.push(`${entrypoints} entrypoint(s) depend on it`); }
+    if (maxFanIn >= 8) { score += maxFanIn >= 20 ? 2 : 1; reasons.push(`a changed symbol is called from ${maxFanIn} places`); }
+    if (changed && tests === 0) { score += 2; reasons.push('no test reaches the changed code'); }
+    if (!changed) return { level: 'NONE', score: 0, reasons: ['no analysed symbols changed'] };
+    const level = score <= 1 ? 'LOW' : score <= 3 ? 'MEDIUM' : score <= 6 ? 'HIGH' : 'CRITICAL';
+    return { level, score, reasons };
+  }
+
   // Mirrors analysis.compute_impact for explicit file/symbol seeds (static site mode).
   function computeImpactLocal(opts, maxDepth = 8) {
     const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
@@ -138,7 +152,10 @@
     }
     impacted.sort((a, b) => a.hop - b.hop || b.fan_in - a.fan_in);
     entrypoints.sort((a, b) => a.hop - b.hop);
+    const risk = assessRisk(seeds.length, impacted.length, files.size, entrypoints.length, tests.length,
+      Math.max(0, ...seeds.map((n) => n.fan_in)));
     return {
+      risk,
       source: 'explicit',
       changed_files: [...new Set(seeds.map((n) => n.file))],
       changed_symbols: seeds.map((n) => ({ id: n.id, name: n.name, file: n.file })),
@@ -1048,6 +1065,16 @@
                   : 'Click "Impact" in the top bar for git diff, or "Blast Radius" on any node.'}
               </p>
             {:else}
+              {#if impactData.risk}
+                <div class="risk risk-{impactData.risk.level.toLowerCase()}">
+                  <strong>Risk: {impactData.risk.level}</strong>
+                  {#if impactData.risk.reasons?.length}
+                    <ul>
+                      {#each impactData.risk.reasons as r}<li>{r}</li>{/each}
+                    </ul>
+                  {/if}
+                </div>
+              {/if}
               <p class="impact-meta">
                 {impactData.source} · {impactData.summary.changed_symbol_count} changed ·
                 {impactData.summary.impacted_symbol_count} upstream ·
@@ -1832,4 +1859,19 @@
       max-height: 60vh;
     }
   }
+
+  .risk {
+    border: 1px solid #334155;
+    border-left-width: 4px;
+    border-radius: 6px;
+    padding: 0.45rem 0.6rem;
+    margin: 0.4rem 0 0.6rem;
+    font-size: 0.8rem;
+    background: #0f172a;
+  }
+  .risk ul { margin: 0.3rem 0 0; padding-left: 1rem; color: #cbd5e1; }
+  .risk-low, .risk-none { border-left-color: #22c55e; }
+  .risk-medium { border-left-color: #eab308; }
+  .risk-high { border-left-color: #f97316; }
+  .risk-critical { border-left-color: #ef4444; }
 </style>
