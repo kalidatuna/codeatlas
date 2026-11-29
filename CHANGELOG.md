@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.0 (2026-11-29)
+
+**Accuracy, measured** (new [`bench/`](bench/): recall against runtime calls from each project's test suite, precision against Jedi)
+- Flask: recall 67.7% → **87.9%**, precision 88.9% → **99.5%**. Click (not used while tuning): recall 65.0% → **90.5%**, precision 98.4% → **99.2%**.
+- `super().method()` resolves to the base class; `self.attr.method()` uses attribute types from constructors, annotations and annotated parameters (also inherited from base classes in the same file).
+- Return annotations type locals and chained calls (`s = self.get_serializer()`, `self.make().dumps()`); calls on library types add no false edges.
+- Calling a parameter or local variable (`load(f)`) no longer links to a same-named function.
+- Virtual dispatch: `self.m()` and calls on untyped receivers also reach overrides in project subclasses; such edges are excluded from cycle detection so template-method patterns are not reported as cycles.
+- Untyped receivers resolve to the only project method with that name (ignoring test fakes) or to the root of a single class family.
+- pytest fixtures: `def test_x(runner)` uses the type the `runner` fixture returns.
+- Decorators and default arguments are attributed to the enclosing scope where they run.
+- `pkg.sub.func()` resolves to the submodule function; objects imported with lowercase names (`current_app`) fall back to method resolution.
+- One pre-pass per file instead of several tree walks (Django: 11 s).
+
 ## 0.7.2 (2026-11-29)
 
 **Phones and tablets** (checked on iPhone SE, iPhone 13, Pixel 7, Galaxy S9+, iPad Mini)

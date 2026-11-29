@@ -180,7 +180,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: kutyfuty/codeatlas@v0.7.2
+      - uses: kutyfuty/codeatlas@v0.8.0
         with:
           baseline-only: "true"
           comment-on-pr: "true"
@@ -227,15 +227,26 @@ There are excellent code-graph tools; pick the one that fits your workload. Fact
 | Framework-aware dead code | ✅ discord.py, axum, Svelte, pytest, Cloudflare… | partial | — | — | — |
 | Agent self-check of its edits | ✅ `check_changes` | ✅ impact radius | ✅ change detection | — | — |
 | Interactive UI / static site export | ✅ / ✅ | D3 viz | web explorer | — | graphs via Graphviz |
-| Precision | heuristic, name/type/import based | Tree-sitter AST | Tree-sitter AST | compiler-grade (LSP) | exact imports |
+| Precision | measured: 99% precision, 88–90% recall on Flask/Click ([bench](bench/)) | Tree-sitter AST | Tree-sitter AST | compiler-grade (LSP) | exact imports |
 | Languages | 9 | ~35 | 10–18 | 40+ | 1 each |
 
 **Where CodeAtlas is the better fit:** you want layer rules and "no new cycles" enforced in CI across languages, a tiny MCP surface for your agent, and zero setup (works in air-gapped or locked-down environments).
 **Where others win:** very large monorepos, compiler-grade precision (Serena), many more languages, semantic search, persistent indexes.
 
+## Accuracy, measured
+
+Static call graphs are always approximations, so CodeAtlas measures itself instead of claiming. On two real projects (details and a one-command reproduction in [`bench/`](bench/)):
+
+| Project | Recall: real calls found | Precision: edges confirmed by Jedi |
+|---|---|---|
+| pallets/flask | **87.9%** (501 / 570) | **99.5%** (392 / 394) |
+| pallets/click | **90.5%** (1,388 / 1,533) | **99.2%** (952 / 960) |
+
+Recall is checked against calls recorded while each project's test suite runs; precision against [Jedi](https://github.com/davidhalter/jedi), the "go to definition" engine used by many editors. Version 0.7 scored 67.7% / 88.9% on Flask.
+
 ## Accuracy notes
 
-CodeAtlas resolves calls statically. Bare calls, `self.x()`, typed receivers (`svc: Service`, `x = Service()`), module calls (`utils.load()`) and package re-exports are resolved; calls on untyped receivers only match code in imported modules, and generic names (`get`, `pop`, `json`...) are never guessed. Dynamic dispatch (`getattr`, dependency injection) can't be seen statically, so "unreferenced" means *candidate*, not proof. Bug reports with a minimal example are very welcome.
+CodeAtlas resolves calls statically: bare calls, `self.x()` and `super().x()`, typed receivers (`svc: Service`, `x = Service()`, `self.serializer = Serializer()`, return annotations such as `def get() -> Service`), pytest fixtures (`def test(runner)` with a `runner` fixture returning `CliRunner()`), module and submodule calls (`utils.load()`, `flask.json.dumps()`), package re-exports and virtual dispatch to subclass overrides. Calls on untyped receivers match a method only when its name is unique in the project or belongs to one class family; generic names (`get`, `pop`, `json`...) are never guessed. Cycles are computed on direct calls only. Dynamic dispatch (`getattr`, dependency injection) can't be seen statically, so "unreferenced" means *candidate*, not proof. Bug reports with a minimal example are very welcome.
 
 ## Security
 

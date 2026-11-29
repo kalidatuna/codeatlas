@@ -32,9 +32,15 @@ class ParsedFile:
     chain_calls: dict[str, list[str]] = field(default_factory=dict)
     # Caller ID -> (module name, symbol name) for calls through an imported module (`utils.load()`).
     module_calls: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    # Caller ID -> (submodule, name) for `pkg.sub.func()` where `pkg` is an imported package.
+    submodule_calls: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     # Non-call references that keep a symbol alive: module-level calls, callbacks passed by
     # name (`Thread(target=worker)`), `self.handler` bound methods, `mod.func` references.
     refs: set[str] = field(default_factory=set)
+    # pytest fixtures defined here: fixture name -> type it returns (`runner` -> "CliRunner").
+    fixture_types: dict[str, str] = field(default_factory=dict)
+    # Caller ID -> (parameter name, method) for calls on untyped parameters (`runner.invoke()`).
+    param_calls: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     # Class symbol ID -> base class names as written (`commands.Cog` -> "Cog").
     class_bases: dict[str, list[str]] = field(default_factory=dict)
     self_refs: set[str] = field(default_factory=set)

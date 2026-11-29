@@ -50,6 +50,22 @@ _AMBIGUOUS_GLOBAL_NAMES = frozenset({
 })
 
 
+_TEST_DIR_PARTS = frozenset({"tests", "test", "__tests__", "spec", "e2e", "testing"})
+
+
+def _looks_like_test(path: str) -> bool:
+    parts = path.replace("\\", "/").lower().split("/")
+    name = parts[-1]
+    return (
+        any(p in _TEST_DIR_PARTS for p in parts[:-1])
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+        or name == "conftest.py"
+        or ".test." in name
+        or ".spec." in name
+    )
+
+
 def _compile_ignore_patterns(patterns: list[str]) -> list[re.Pattern[str]]:
     return [re.compile(fnmatch.translate(pat)) for pat in patterns]
 
@@ -266,7 +282,17 @@ def _resolve_target(
             return best_candidate
 
     # 3. Unique symbol in codebase (skip overly generic names)
-    if global_fallback and len(candidates) == 1 and callee_name not in _AMBIGUOUS_GLOBAL_NAMES:
+    if callee_name in _AMBIGUOUS_GLOBAL_NAMES:
+        return None
+    if strict:
+        # Untyped receivers (`app.app_context()`, `current_app.json.dumps()`): accept the only
+        # project method with that name, ignoring test fakes (`FakeSession.post`) that would
+        # otherwise capture library calls.
+        real = [c for c in candidates if not _looks_like_test(c.file)]
+        if len(real) == 1 and (global_fallback or len(callee_name) >= 6 or "_" in callee_name):
+            return real[0]
+        return None
+    if global_fallback and len(candidates) == 1:
         return candidates[0]
 
     return None
@@ -398,6 +424,97 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
     edge_counts: Counter[tuple[str, str]] = Counter()
     resolve_cache: dict[tuple, SymbolNode | None] = {}
     file_lang = {f.path: f.language for f in files}
+    direct_pairs: set[tuple[str, str]] = set()
+    dispatch_pairs: set[tuple[str, str]] = set()
+
+    # Class hierarchy (by class name) for virtual dispatch: `self.check()` in a base class also
+    # reaches every override in project subclasses (class hierarchy analysis).
+    children: dict[str, set[str]] = defaultdict(set)
+    for _rel, _parsed in parsed_files:
+        for class_id, bases in _parsed.class_bases.items():
+            cls_node = node_map.get(class_id)
+            if cls_node:
+                for b in bases:
+                    if b and b != cls_node.name:
+                        children[b].add(cls_node.name)
+    methods_by_class_name: dict[tuple[str, str], list[SymbolNode]] = defaultdict(list)
+    for n in all_nodes:
+        if n.kind == "method" and n.parent:
+            methods_by_class_name[(n.parent, n.name)].append(n)
+
+    bases_of: dict[str, set[str]] = defaultdict(set)
+    for base, kids in children.items():
+        for kid in kids:
+            bases_of[kid].add(base)
+
+    def ancestors(cls: str) -> set[str]:
+        out: set[str] = set()
+        todo = list(bases_of.get(cls, ()))
+        while todo:
+            c = todo.pop()
+            if c not in out:
+                out.add(c)
+                todo.extend(bases_of.get(c, ()))
+        return out
+
+    def family_root(name: str) -> SymbolNode | None:
+        """`tag.check(v)` on an untyped receiver: if every project method called `check` belongs
+        to one class family, resolve to the family's root (overrides are added as dispatch)."""
+        if name in _AMBIGUOUS_GLOBAL_NAMES:
+            return None
+        cands = [c for c in by_name.get(name, ()) if c.kind == "method" and c.parent and not _looks_like_test(c.file)]
+        if len(cands) < 2:
+            return None
+        classes = {c.parent for c in cands}
+        roots = [c for c in cands if not (ancestors(c.parent) & classes)]
+        if len(roots) != 1:
+            return None
+        root = roots[0]
+        if all(c is root or root.parent in ancestors(c.parent) for c in cands):
+            return root
+        return None
+
+    # pytest fixtures across the repo (conftest.py and test modules): name -> produced type.
+    fixture_votes: dict[str, set[str]] = defaultdict(set)
+    for _rel, _parsed in parsed_files:
+        for fname, ftype in _parsed.fixture_types.items():
+            fixture_votes[fname].add(ftype)
+    fixture_types = {k: next(iter(v)) for k, v in fixture_votes.items() if len(v) == 1}
+
+    descendants_cache: dict[str, list[str]] = {}
+
+    def descendants(cls: str) -> list[str]:
+        cached = descendants_cache.get(cls)
+        if cached is None:
+            seen = {cls}
+            order: list[str] = []
+            todo = list(children.get(cls, ()))
+            while todo:
+                c = todo.pop()
+                if c not in seen:
+                    seen.add(c)
+                    order.append(c)
+                    todo.extend(children.get(c, ()))
+            descendants_cache[cls] = cached = order
+        return cached
+
+    overrides_cache: dict[str, list[SymbolNode]] = {}
+
+    def overrides(target: SymbolNode) -> list[SymbolNode]:
+        """Same-named methods in project subclasses (at most 12), cached per target."""
+        if target.kind != "method" or not target.parent or target.parent not in children:
+            return []
+        cached = overrides_cache.get(target.id)
+        if cached is None:
+            cached = []
+            for cls in descendants(target.parent):
+                for m in methods_by_class_name.get((cls, target.name), ()):
+                    if m.id != target.id:
+                        cached.append(m)
+                if len(cached) >= 12:
+                    break
+            overrides_cache[target.id] = cached = cached[:12]
+        return cached
 
     for rel_posix, parsed in parsed_files:
         import_paths = _build_import_paths(parsed.imports)
@@ -424,16 +541,21 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
                 resolve_cache[key] = _resolve_module_member(module, name, import_paths, by_name, file_meta)
             return resolve_cache[key]
 
-        def add_edge(caller_id: str, target: SymbolNode | None) -> None:
+        def add_edge(caller_id: str, target: SymbolNode | None, dispatch: bool = False) -> None:
             if target and target.id != caller_id:
                 edge_counts[(caller_id, target.id)] += 1
+                (dispatch_pairs if dispatch else direct_pairs).add((caller_id, target.id))
 
         consumed_per_caller: dict[str, Counter[str]] = defaultdict(Counter)
         for caller_id, qcallees in parsed.qualified_calls.items():
             caller_node = node_map.get(caller_id)
             for raw_owner, raw_meth in qcallees:
                 resolved_owner = parsed.aliases.get(raw_owner, raw_owner)
-                add_edge(caller_id, resolve(f"{resolved_owner}.{raw_meth}", caller_node, _MEMBER_KINDS if split else None))
+                target = resolve(f"{resolved_owner}.{raw_meth}", caller_node, _MEMBER_KINDS if split else None)
+                add_edge(caller_id, target)
+                if split and target is not None:
+                    for ov in overrides(target):
+                        add_edge(caller_id, ov, dispatch=True)
                 if not split:
                     # Legacy analyzers also list the method name in raw_calls; skip that duplicate.
                     consumed_per_caller[caller_id][raw_meth] += 1
@@ -478,11 +600,40 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
                 caller_node = node_map.get(caller_id)
                 for meth in methods:
                     member_names.add(meth)
-                    add_edge(caller_id, resolve(meth, caller_node, _MEMBER_KINDS, allow_global, strict))
+                    target = resolve(meth, caller_node, _MEMBER_KINDS, allow_global, strict)
+                    if target is None and calls is not parsed.self_calls:
+                        target = family_root(meth)
+                    add_edge(caller_id, target)
+                    # self.m() and untyped receivers can be any subclass: add overrides (CHA).
+                    if target is not None:
+                        for ov in overrides(target):
+                            add_edge(caller_id, ov, dispatch=True)
 
-        for caller_id, pairs in parsed.module_calls.items():
+        if fixture_types:
+            for caller_id, pairs in parsed.param_calls.items():
+                caller_node = node_map.get(caller_id)
+                for param, meth in pairs:
+                    ftype = fixture_types.get(param)
+                    if ftype:
+                        target = resolve(f"{ftype}.{meth}", caller_node, _MEMBER_KINDS)
+                        add_edge(caller_id, target)
+                        if target is not None:
+                            for ov in overrides(target):
+                                add_edge(caller_id, ov, dispatch=True)
+
+        for caller_id, pairs in parsed.submodule_calls.items():
             for module, name in pairs:
                 add_edge(caller_id, module_member(module, name))
+
+        for caller_id, pairs in parsed.module_calls.items():
+            caller_node = node_map.get(caller_id)
+            for module, name in pairs:
+                target = module_member(module, name)
+                if target is None:
+                    # `from .globals import current_app` binds an object, not a module:
+                    # treat `current_app.url_for()` as a method call on an untyped receiver.
+                    target = resolve(name, caller_node, _MEMBER_KINDS, False, True)
+                add_edge(caller_id, target)
 
         # Non-call references keep symbols out of the dead-code list without adding call edges.
         referenced: set[str] = set()
@@ -556,7 +707,10 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
         for (src_f, tgt_f), cnt in sorted(file_edge_counts.items())
     ]
 
-    cycles = _find_cycles(all_nodes, edges)
+    # Cycles are reported on direct calls only: virtual-dispatch edges (base method -> every
+    # override) are real call paths but would turn template-method patterns into "cycles".
+    dispatch_only = dispatch_pairs - direct_pairs
+    cycles = _find_cycles(all_nodes, [e for e in edges if (e.source, e.target) not in dispatch_only])
     return CodeGraph(
         root=str(root),
         nodes=all_nodes,
