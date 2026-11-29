@@ -1,0 +1,29 @@
+# Example React/Next.js project with root-level components/, pages/, api/ and lib/.
+# Keep reusable components independent of page and API entry points;
+# keep shared library helpers independent of UI components and pages.
+# Copy to .codeatlas.toml in your project root, then run:
+# codeatlas check . --baseline origin/main
+
+[check]
+max_cycles = 0
+min_health = 0
+
+[[rules]]
+name = "Components must not call pages"
+from = "components/*"
+forbid = "pages/*"
+
+[[rules]]
+name = "Components must not call API handlers"
+from = "components/*"
+forbid = "api/*"
+
+[[rules]]
+name = "Library must not call components"
+from = "lib/*"
+forbid = "components/*"
+
+[[rules]]
+name = "Library must not call pages"
+from = "lib/*"
+forbid = "pages/*"

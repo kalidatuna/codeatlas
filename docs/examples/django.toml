@@ -1,0 +1,24 @@
+# Example Django project with accounts/ and orders/ at the repository root.
+# Spell out cross-app pairs to allow each app to use its own models.
+# Calls from template tags into either app’s views are also forbidden.
+# Copy to .codeatlas.toml in your project root, then run:
+# codeatlas check . --baseline origin/main
+
+[check]
+max_cycles = 0
+min_health = 0
+
+[[rules]]
+name = "Accounts views must not call orders models"
+from = "accounts/views.py"
+forbid = "orders/models.py"
+
+[[rules]]
+name = "Orders views must not call accounts models"
+from = "orders/views.py"
+forbid = "accounts/models.py"
+
+[[rules]]
+name = "Template tags must not call views"
+from = "*/templatetags/*"
+forbid = "*/views.py"

@@ -188,6 +188,8 @@ codeatlas check . --baseline origin/main            # only NEW cycles / violatio
 codeatlas diff . --base origin/main --with-impact --format markdown   # PR report
 ```
 
+See [boundary rule examples](docs/examples/) for Django, React/Next.js, clean/hexagonal architecture, and FastAPI layouts.
+
 ### GitHub Action
 
 ```yaml

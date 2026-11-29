@@ -1,0 +1,18 @@
+# Example clean/hexagonal layout with root-level domain/, infrastructure/ and adapters/.
+# Keep domain logic independent of concrete persistence and external adapters.
+# Copy to .codeatlas.toml in your project root, then run:
+# codeatlas check . --baseline origin/main
+
+[check]
+max_cycles = 0
+min_health = 0
+
+[[rules]]
+name = "Domain must not call infrastructure"
+from = "domain/*"
+forbid = "infrastructure/*"
+
+[[rules]]
+name = "Domain must not call adapters"
+from = "domain/*"
+forbid = "adapters/*"

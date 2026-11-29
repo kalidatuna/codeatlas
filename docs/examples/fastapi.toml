@@ -1,0 +1,29 @@
+# Example FastAPI project with root-level routers/, services/ and repositories/.
+# Routers call services; services may call repositories.
+# Forbid the direct router-to-repository shortcut and reverse dependencies.
+# Copy to .codeatlas.toml in your project root, then run:
+# codeatlas check . --baseline origin/main
+
+[check]
+max_cycles = 0
+min_health = 0
+
+[[rules]]
+name = "Routers must not call repositories"
+from = "routers/*"
+forbid = "repositories/*"
+
+[[rules]]
+name = "Services must not call routers"
+from = "services/*"
+forbid = "routers/*"
+
+[[rules]]
+name = "Repositories must not call services"
+from = "repositories/*"
+forbid = "services/*"
+
+[[rules]]
+name = "Repositories must not call routers"
+from = "repositories/*"
+forbid = "routers/*"
