@@ -47,6 +47,59 @@ def test_default_scan_uses_ignore_config(ignore_repo: Path, monkeypatch, capsys)
     assert "Files: 3 " in capsys.readouterr().out
 
 
+def test_init_preview_uses_scan_ignores_without_writing(ignore_repo: Path, capsys) -> None:
+    (ignore_repo / "examples" / "sample.py").write_text(
+        "def left():\n    right()\n\ndef right():\n    left()\n", encoding="utf-8",
+    )
+    config = ignore_repo / ".codeatlas.toml"
+    original = config.read_bytes()
+
+    assert main(["init", str(ignore_repo), "--print"]) == 0
+    preview = capsys.readouterr().out
+    assert "3 files" in preview
+    assert "max_cycles = 0" in preview
+    assert 'ignore = ["examples/*", ".github/*"]' in preview
+    assert config.read_bytes() == original
+
+
+def test_init_force_keeps_and_combines_scan_ignores(ignore_repo: Path, capsys) -> None:
+    config = ignore_repo / ".codeatlas.toml"
+    config.write_text(
+        config.read_text(encoding="utf-8") + '\n[check]\nmax_cycles = "regenerate me"\n',
+        encoding="utf-8",
+    )
+    (ignore_repo / "generated_pb2.py").write_text(
+        "def left():\n    right()\n\ndef right():\n    left()\n", encoding="utf-8",
+    )
+    args = ["init", str(ignore_repo), "--force", *IGNORE_FLAGS]
+
+    assert main(args) == 0
+    settings = analysis.load_config(ignore_repo)
+    assert settings.scan_ignores == ["examples/*", ".github/*", "*_pb2.py", "local_only.py"]
+    assert settings.max_cycles == 0
+    original = config.read_bytes()
+    assert main(args) == 0
+    assert config.read_bytes() == original
+
+    capsys.readouterr()
+    assert main(["check", str(ignore_repo), "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["stats"]["total_files"] == 1
+
+
+def test_init_writes_cli_patterns_as_toml_strings(tmp_path: Path) -> None:
+    pattern = 'café 🐍/quote"#back\\slash\u2028\x7f'
+
+    assert main(["init", str(tmp_path), "--ignore", pattern]) == 0
+    assert analysis.load_config(tmp_path).scan_ignores == [pattern]
+
+
+def test_init_force_can_replace_invalid_scan_config(tmp_path: Path) -> None:
+    (tmp_path / ".codeatlas.toml").write_text("[scan]\nignore = 42\n", encoding="utf-8")
+
+    assert main(["init", str(tmp_path), "--force", "--ignore", "generated.py"]) == 0
+    assert analysis.load_config(tmp_path).scan_ignores == ["generated.py"]
+
+
 def test_export_can_ignore_an_explicit_file(ignore_repo: Path, capsys) -> None:
     assert main(["export", str(ignore_repo / "generated_pb2.py"), *IGNORE_FLAGS]) == 0
     assert json.loads(capsys.readouterr().out)["files"] == []

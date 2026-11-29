@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import __version__
 from .analysis import (
+    AtlasConfig,
     _strip_dot_slash,
     compare_graphs,
     compute_impact,
@@ -215,7 +216,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target repository path (default: $CLAUDE_PROJECT_DIR if set, else the current directory)",
     )
 
-    for scan_parser in (p_scan, p_serve, p_export, p_impact, p_check, p_diff, p_mcp):
+    for scan_parser in (p_scan, p_serve, p_export, p_impact, p_check, p_diff, p_init, p_mcp):
         scan_parser.add_argument(
             "--ignore", action="append", default=[], metavar="PATTERN",
             help="Exclude a file or directory pattern from the scan (repeatable)",
@@ -261,12 +262,30 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: path does not exist: {target}", file=sys.stderr)
         return 1
 
+    config_path = getattr(args, "config", None)
+    try:
+        cfg = load_config(
+            target,
+            Path(config_path) if config_path else None,
+            scan_only=args.command == "init",
+        )
+        for raw_rule in getattr(args, "rules", []):
+            cfg.rules.append(parse_rule_spec(raw_rule))
+    except (FileNotFoundError, ValueError) as exc:
+        if args.command != "init" or not args.force:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        cfg = AtlasConfig()
+        print(f"Using command-line scan exclusions only. {exc}", file=sys.stderr)
+    extra_ignores = [_strip_dot_slash(pattern) for pattern in [*cfg.scan_ignores, *args.ignore]]
+
     if args.command == "init":
-        graph = _scan(target)
+        scan_ignores = list(dict.fromkeys(extra_ignores))
+        graph = _scan(target, scan_ignores)
         if args.print_only:
-            print(render_config(graph))
+            print(render_config(graph, scan_ignores=scan_ignores))
             return 0
-        path, written = write_config(graph, target, force=args.force)
+        path, written = write_config(graph, target, force=args.force, scan_ignores=scan_ignores)
         if not written:
             print(f"{path} already exists (use --force to overwrite, --print to preview).", file=sys.stderr)
             return 1
@@ -274,16 +293,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Wrote {path} with today's baseline" + (f" and {len(rules)} suggested boundary rule(s)." if rules else "."))
         print("Next: codeatlas check .   (or in CI: codeatlas check . --baseline origin/main)")
         return 0
-
-    config_path = getattr(args, "config", None)
-    try:
-        cfg = load_config(target, Path(config_path) if config_path else None)
-        for raw_rule in getattr(args, "rules", []):
-            cfg.rules.append(parse_rule_spec(raw_rule))
-    except (FileNotFoundError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-    extra_ignores = [_strip_dot_slash(pattern) for pattern in [*cfg.scan_ignores, *args.ignore]]
 
     if args.command == "scan":
         return _print_summary(target, extra_ignores)

@@ -149,8 +149,13 @@ def parse_rule_spec(spec: str) -> AtlasRule:
     return AtlasRule(name=f"{src} -> {dst}", from_pattern=src, forbid_pattern=dst)
 
 
-def load_config(root: Path, config_path: Path | None = None) -> AtlasConfig:
-    """Load `.codeatlas.toml` from project root if present."""
+def load_config(
+    root: Path,
+    config_path: Path | None = None,
+    *,
+    scan_only: bool = False,
+) -> AtlasConfig:
+    """Load project config, reading only scan settings when regenerating checks and rules."""
     base_dir = root if root.is_dir() else root.parent
     cfg_file = config_path if config_path is not None else (base_dir / ".codeatlas.toml")
     if config_path is not None and not cfg_file.is_file():
@@ -167,16 +172,18 @@ def load_config(root: Path, config_path: Path | None = None) -> AtlasConfig:
     except Exception as exc:
         raise ValueError(f"Invalid TOML config in {cfg_file}: {exc}") from exc
 
-    chk = parsed.get("check") or {}
-    if not isinstance(chk, dict):
-        raise ValueError(f"Invalid [check] section in {cfg_file}")
-
     scan = parsed.get("scan", {})
     if not isinstance(scan, dict):
         raise ValueError(f"Invalid [scan] section in {cfg_file}")
     scan_ignores = scan.get("ignore", [])
     if not isinstance(scan_ignores, list) or any(not isinstance(pattern, str) for pattern in scan_ignores):
         raise ValueError(f"Invalid [scan].ignore in {cfg_file}: expected an array of strings")
+    if scan_only:
+        return AtlasConfig(scan_ignores=scan_ignores)
+
+    chk = parsed.get("check") or {}
+    if not isinstance(chk, dict):
+        raise ValueError(f"Invalid [check] section in {cfg_file}")
 
     rules: list[AtlasRule] = []
     raw_rules = parsed.get("rules") or []

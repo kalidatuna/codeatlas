@@ -81,8 +81,8 @@ Set repository-wide ignore patterns in `.codeatlas.toml`:
 ignore = ["examples/*", "*_pb2.py"]
 ```
 
-Use repeatable `--ignore PATTERN` flags to add to these patterns for any run of
-`scan`, `serve`, `export`, `impact`, `check`, `diff`, or `mcp`:
+Add repeatable `--ignore PATTERN` flags to `scan`, `serve`, `export`, `impact`,
+`check`, `diff`, `mcp`, or `init` to extend these exclusions.
 
 ```bash
 codeatlas export . --ignore './scratch/*' --ignore 'generated.py'
@@ -91,6 +91,9 @@ codeatlas export . --ignore './scratch/*' --ignore 'generated.py'
 Patterns match filenames and paths relative to the scan root. The same exclusions
 apply to rescans in `serve` and `mcp` and to Git baselines. For a JSON baseline,
 export the snapshot with the same ignore patterns.
+
+Both saved and previewed `init` configurations include the scan exclusions used
+to build their baseline.
 
 ## Built for big codebases too
 
