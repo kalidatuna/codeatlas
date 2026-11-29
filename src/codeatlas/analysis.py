@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import fnmatch
 import io
 import json
@@ -84,6 +83,24 @@ def _strip_toml_comment(line: str) -> str:
 
 
 _TOML_STRING_ARRAY_ITEM = re.compile(r"""\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:,|\Z)""")
+_TOML_CONTROL_CHARACTER = re.compile(r"[\x00-\x08\x0A-\x1F\x7F]")
+_TOML_BASIC_ESCAPE = re.compile(r"\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)")
+_TOML_SIMPLE_ESCAPES = {
+    "b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\",
+}
+
+
+def _decode_toml_escape(match: re.Match[str]) -> str:
+    """Decode a TOML 1.0 basic-string escape."""
+    escape = match[0][1:]
+    if escape in _TOML_SIMPLE_ESCAPES:
+        return _TOML_SIMPLE_ESCAPES[escape]
+    if len(escape) > 1:
+        codepoint = int(escape[1:], 16)
+        if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+            raise ValueError(f"Invalid Unicode scalar in TOML escape {match[0]!r}")
+        return chr(codepoint)
+    raise ValueError(f"Invalid TOML escape {match[0]!r}")
 
 
 def _parse_toml_string_array(value: str) -> list[str]:
@@ -94,7 +111,10 @@ def _parse_toml_string_array(value: str) -> list[str]:
         if match is None:
             raise ValueError("Expected a TOML array of strings")
         token = match[1]
-        items.append(token[1:-1] if token.startswith("'") else ast.literal_eval(token))
+        contents = token[1:-1]
+        if _TOML_CONTROL_CHARACTER.search(contents):
+            raise ValueError("Unescaped control character in TOML string")
+        items.append(_TOML_BASIC_ESCAPE.sub(_decode_toml_escape, contents) if token.startswith('"') else contents)
         remaining = remaining[match.end():].lstrip()
     return items
 
@@ -103,7 +123,7 @@ def _parse_toml_fallback(text: str) -> dict[str, Any]:
     """Minimal TOML subset parser for CodeAtlas configuration on Python 3.10."""
     data: dict[str, Any] = {}
     section: dict[str, Any] = data
-    lines = iter(text.splitlines())
+    lines = iter(text.split("\n"))
     for raw_line in lines:
         line = _strip_toml_comment(raw_line).strip()
         if not line:

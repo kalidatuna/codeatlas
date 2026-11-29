@@ -89,6 +89,10 @@ ignore = [
   "comma,#tag/*",
   'literal\path/*.py',
   "quote\"#tag.py",
+  "caf\u00E9\U0001F40D/*",
+  "path\\file.py",
+  "controls\b\t\n\f\r",
+  'octal\056literal',
 ]
 
 [check]
@@ -97,8 +101,25 @@ min_health = 85
         encoding="utf-8",
     )
     cfg = analysis.load_config(tmp_path)
-    assert cfg.scan_ignores == ["./examples/*", "comma,#tag/*", r"literal\path/*.py", 'quote"#tag.py']
+    assert cfg.scan_ignores == [
+        "./examples/*", "comma,#tag/*", r"literal\path/*.py", 'quote"#tag.py',
+        "café🐍/*", r"path\file.py", "controls\b\t\n\f\r", r"octal\056literal",
+    ]
     assert cfg.min_health == 85
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [r"\056", r"\x2e", r"\q", r"\/", r"\u123", r"\uD800", r"\U00110000", "\x7f"],
+)
+def test_toml_fallback_rejects_invalid_scan_ignore_strings(tmp_path: Path, monkeypatch, invalid: str) -> None:
+    monkeypatch.setattr(analysis, "_tomllib", None)
+    (tmp_path / ".codeatlas.toml").write_text(
+        f'[scan]\nignore = ["prefix{invalid}suffix"]\n', encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Invalid TOML config"):
+        analysis.load_config(tmp_path)
 
 
 def test_non_array_scan_ignores_report_a_config_error(tmp_path: Path, capsys) -> None:
