@@ -142,8 +142,11 @@ def _tool_definitions() -> list[dict[str, Any]]:
 class CodeAtlasMCPServer:
     """Stateful MCP request handler backed by a scanned CodeGraph."""
 
-    def __init__(self, root: Path, graph: CodeGraph | None = None) -> None:
+    def __init__(
+        self, root: Path, graph: CodeGraph | None = None, *, extra_ignores: list[str] | None = None,
+    ) -> None:
         self.root = root.resolve()
+        self._extra_ignores = list(extra_ignores or [])
         # Scanned lazily on the first tool call so `initialize` answers instantly even on
         # repositories that take several seconds to scan (MCP clients time out on startup).
         self._graph = graph
@@ -152,13 +155,18 @@ class CodeAtlasMCPServer:
     @property
     def graph(self) -> CodeGraph:
         if self._graph is None:
-            self._graph = scan_directory(self.root)
-            self._fingerprint = self._compute_fingerprint()
+            return self._scan()
         return self._graph
 
     @graph.setter
     def graph(self, value: CodeGraph) -> None:
         self._graph = value
+
+    def _scan(self) -> CodeGraph:
+        graph = scan_directory(self.root, extra_ignores=self._extra_ignores)
+        self._graph = graph
+        self._fingerprint = self._compute_fingerprint()
+        return graph
 
     def _compute_fingerprint(self) -> tuple[int, float]:
         """Cheap change detector: number of scanned files and their newest mtime."""
@@ -178,12 +186,8 @@ class CodeAtlasMCPServer:
 
     def _refresh_if_stale(self) -> None:
         """Agents edit code between tool calls; rescan when a scanned file changed."""
-        if self._graph is None:
-            _ = self.graph
-            return
-        if self._compute_fingerprint() != self._fingerprint:
-            self.graph = scan_directory(self.root)
-            self._fingerprint = self._compute_fingerprint()
+        if self._graph is None or self._compute_fingerprint() != self._fingerprint:
+            self._scan()
 
     def _neighbors(self, query: str, direction: str) -> dict[str, Any]:
         matches = resolve_symbols(self.graph, query)
@@ -254,16 +258,14 @@ class CodeAtlasMCPServer:
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Execute an MCP tool and return structured payload."""
         if name == "rescan":
-            self.graph = scan_directory(self.root)
-            self._fingerprint = self._compute_fingerprint()
-            return {"rescanned": True, "stats": self.graph.stats()}
+            return {"rescanned": True, "stats": self._scan().stats()}
 
         self._refresh_if_stale()
 
         if name == "check_changes":
             base = validate_git_ref(str(arguments.get("base") or "HEAD"))
             cfg = load_config(self.root)
-            base_graph = scan_git_ref(self.root, base)
+            base_graph = scan_git_ref(self.root, base, extra_ignores=self._extra_ignores)
             diff = compare_graphs(base_graph, self.graph, config=cfg, base_label=base)
             impact = compute_impact(self.graph, git_ref=base, use_git=True)
             return {
@@ -502,12 +504,14 @@ def serve_mcp_stdio(
     root: Path,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
+    *,
+    extra_ignores: list[str] | None = None,
 ) -> int:
     """Run blocking stdio MCP loop until EOF."""
     in_stream = stdin if stdin is not None else sys.stdin
     out_stream = stdout if stdout is not None else sys.stdout
     out_bin = getattr(out_stream, "buffer", None)
-    server = CodeAtlasMCPServer(root)
+    server = CodeAtlasMCPServer(root, extra_ignores=extra_ignores)
 
     def write_bytes_or_text(payload_str: str) -> None:
         if out_bin is not None:

@@ -32,9 +32,13 @@ def _host_name(host_header: str) -> str:
 
 
 class _AppState:
-    def __init__(self, root: Path, graph: CodeGraph, bind_host: str = "127.0.0.1") -> None:
+    def __init__(
+        self, root: Path, graph: CodeGraph, bind_host: str = "127.0.0.1", *,
+        extra_ignores: list[str] | None = None,
+    ) -> None:
         self.root = root.resolve()
         self.graph = graph
+        self._extra_ignores = list(extra_ignores or [])
         self.lock = threading.Lock()
         self.allowed_hosts = set(_LOOPBACK_HOSTS)
         if bind_host and bind_host not in {"0.0.0.0", "::", ""}:
@@ -42,7 +46,7 @@ class _AppState:
         self.open_bind = bind_host in {"0.0.0.0", "::", ""}
 
     def rescan(self) -> CodeGraph:
-        fresh = scan_directory(self.root)
+        fresh = scan_directory(self.root, extra_ignores=self._extra_ignores)
         with self.lock:
             self.graph = fresh
         return fresh
@@ -262,9 +266,16 @@ class _AtlasHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
 
-def create_server(root: Path, graph: CodeGraph, host: str = "127.0.0.1", port: int = 4173) -> ThreadingHTTPServer:
+def create_server(
+    root: Path,
+    graph: CodeGraph,
+    host: str = "127.0.0.1",
+    port: int = 4173,
+    *,
+    extra_ignores: list[str] | None = None,
+) -> ThreadingHTTPServer:
     """Create a configured ThreadingHTTPServer without starting its loop."""
-    state = _AppState(root=root, graph=graph, bind_host=host)
+    state = _AppState(root=root, graph=graph, bind_host=host, extra_ignores=extra_ignores)
     handler = partial(_AtlasHandler, state=state)
     return _AtlasHTTPServer((host, port), handler)
 
@@ -275,13 +286,15 @@ def serve_graph(
     host: str = "127.0.0.1",
     port: int = 4173,
     open_browser: bool = True,
+    *,
+    extra_ignores: list[str] | None = None,
 ) -> None:
     """Start the local CodeAtlas server and block until Ctrl+C."""
     server: ThreadingHTTPServer | None = None
     last_err: OSError | None = None
     for candidate_port in range(port, port + 11):
         try:
-            server = create_server(root, graph, host=host, port=candidate_port)
+            server = create_server(root, graph, host=host, port=candidate_port, extra_ignores=extra_ignores)
             if candidate_port != port:
                 print(f"Port {port} busy; switched to port {candidate_port}.", flush=True)
             break

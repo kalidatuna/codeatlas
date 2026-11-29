@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import fnmatch
 import io
 import json
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -39,6 +41,7 @@ class AtlasConfig:
     min_health: int = 0
     max_dead_ratio: float | None = None
     rules: list[AtlasRule] = field(default_factory=list)
+    scan_ignores: list[str] = field(default_factory=list)
 
 
 def _strip_toml_value(raw: str) -> Any:
@@ -64,9 +67,14 @@ def _strip_toml_value(raw: str) -> Any:
 def _strip_toml_comment(line: str) -> str:
     """Drop a trailing `# comment`, but keep `#` inside quoted strings (e.g. "src/#gen/*")."""
     quote: str | None = None
+    escaped = False
     for idx, ch in enumerate(line):
         if quote:
-            if ch == quote:
+            if escaped:
+                escaped = False
+            elif quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == quote:
                 quote = None
         elif ch in "\"'":
             quote = ch
@@ -75,11 +83,28 @@ def _strip_toml_comment(line: str) -> str:
     return line
 
 
+_TOML_STRING_ARRAY_ITEM = re.compile(r"""\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:,|\Z)""")
+
+
+def _parse_toml_string_array(value: str) -> list[str]:
+    items: list[str] = []
+    remaining = value[1:-1].strip()
+    while remaining:
+        match = _TOML_STRING_ARRAY_ITEM.match(remaining)
+        if match is None:
+            raise ValueError("Expected a TOML array of strings")
+        token = match[1]
+        items.append(token[1:-1] if token.startswith("'") else ast.literal_eval(token))
+        remaining = remaining[match.end():].lstrip()
+    return items
+
+
 def _parse_toml_fallback(text: str) -> dict[str, Any]:
-    """Minimal TOML subset parser supporting `[check]` and `[[rules]]` on Python 3.10."""
+    """Minimal TOML subset parser for CodeAtlas configuration on Python 3.10."""
     data: dict[str, Any] = {}
     section: dict[str, Any] = data
-    for raw_line in text.splitlines():
+    lines = iter(text.splitlines())
+    for raw_line in lines:
         line = _strip_toml_comment(raw_line).strip()
         if not line:
             continue
@@ -99,7 +124,16 @@ def _parse_toml_fallback(text: str) -> dict[str, Any]:
             continue
         if "=" in line:
             k, v = line.split("=", 1)
-            section[k.strip()] = _strip_toml_value(v)
+            key, value = k.strip(), v.strip()
+            if section is data.get("scan") and key == "ignore" and value.startswith("["):
+                while not value.endswith("]"):
+                    next_line = next(lines, None)
+                    if next_line is None:
+                        raise ValueError("Unterminated [scan].ignore array")
+                    value += "\n" + _strip_toml_comment(next_line).strip()
+                section[key] = _parse_toml_string_array(value)
+            else:
+                section[key] = _strip_toml_value(value)
     return data
 
 
@@ -137,6 +171,13 @@ def load_config(root: Path, config_path: Path | None = None) -> AtlasConfig:
     if not isinstance(chk, dict):
         raise ValueError(f"Invalid [check] section in {cfg_file}")
 
+    scan = parsed.get("scan", {})
+    if not isinstance(scan, dict):
+        raise ValueError(f"Invalid [scan] section in {cfg_file}")
+    scan_ignores = scan.get("ignore", [])
+    if not isinstance(scan_ignores, list) or any(not isinstance(pattern, str) for pattern in scan_ignores):
+        raise ValueError(f"Invalid [scan].ignore in {cfg_file}: expected an array of strings")
+
     rules: list[AtlasRule] = []
     raw_rules = parsed.get("rules") or []
     if not isinstance(raw_rules, list):
@@ -162,6 +203,7 @@ def load_config(root: Path, config_path: Path | None = None) -> AtlasConfig:
             min_health=int(chk.get("min_health", 0)),
             max_dead_ratio=float(raw_dead) if raw_dead is not None else None,
             rules=rules,
+            scan_ignores=scan_ignores,
         )
     except (TypeError, ValueError) as exc:
         raise ValueError(f"Invalid numeric threshold in {cfg_file}: {exc}") from exc
@@ -768,7 +810,7 @@ def load_graph_from_json(json_path: Path) -> CodeGraph:
         raise ValueError(f"Invalid CodeAtlas JSON baseline {json_path}: {exc}") from exc
 
 
-def scan_git_ref(root: Path, git_ref: str) -> CodeGraph:
+def scan_git_ref(root: Path, git_ref: str, *, extra_ignores: list[str] | None = None) -> CodeGraph:
     """Export a git ref via `git archive` into a temp directory and scan it without touching the worktree."""
     target_dir = root if root.is_dir() else root.parent
     git_ref = validate_git_ref(git_ref)
@@ -801,7 +843,7 @@ def scan_git_ref(root: Path, git_ref: str) -> CodeGraph:
                 extracted = tf.extractfile(member)
                 if extracted is not None:
                     dest.write_bytes(extracted.read())
-        return scan_directory(tmp_root)
+        return scan_directory(tmp_root, extra_ignores=extra_ignores)
 
 
 def compare_graphs(

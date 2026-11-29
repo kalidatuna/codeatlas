@@ -72,6 +72,26 @@ Windows paths (`src\app.py`), CRLF line endings, symlinked project folders and l
 
 Languages: Python (full `ast`), JavaScript, TypeScript and Svelte (structural parser, optional Tree-sitter), Go, Rust, Java, C and C++ (structural parser, optional Tree-sitter: `pip install "codeatlas-viz[treesitter]"`).
 
+### Exclude files from the graph
+
+Set repository-wide ignore patterns in `.codeatlas.toml`:
+
+```toml
+[scan]
+ignore = ["examples/*", "*_pb2.py"]
+```
+
+Use repeatable `--ignore PATTERN` flags to add to these patterns for any run of
+`scan`, `serve`, `export`, `impact`, `check`, `diff`, or `mcp`:
+
+```bash
+codeatlas export . --ignore './scratch/*' --ignore 'generated.py'
+```
+
+Patterns match filenames and paths relative to the scan root. The same exclusions
+apply to rescans in `serve` and `mcp` and to Git baselines. For a JSON baseline,
+export the snapshot with the same ignore patterns.
+
 ## Built for big codebases too
 
 A 3,000-file repository has tens of thousands of functions; drawing all of them at once helps nobody. So the UI starts where people start:
