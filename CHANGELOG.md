@@ -11,6 +11,7 @@
 - `uvx codeatlas-viz <command>` works directly; `codeatlas mcp` defaults to `$CLAUDE_PROJECT_DIR`.
 - Claude Code plugin: `/plugin marketplace add kutyfuty/codeatlas`.
 - UI works on phones; blast radius focuses the view on affected nodes.
+- C, C++ and Java: `main()` and methods named like Go/Rust keywords (`go`, `select`, `match`...) are detected.
 
 **Accuracy**
 - Untyped and chained member calls only bind to explicitly imported modules and never to generic names (`client.get()` no longer resolves to an unrelated `get` method); package re-exports (`flask.make_response`) resolve.
