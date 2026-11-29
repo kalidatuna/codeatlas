@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.1 (2026-11-29)
+
+- Resizable side panels: drag the edge between a panel and the graph; double-click it to reset. Widths are remembered in your browser.
+- Pan with the right or middle mouse button, or Ctrl/Cmd + left drag, even when the press starts on a node; the browser context menu no longer opens over the graph and the selection is kept.
+
 ## 0.9.0 (2026-11-29)
 
 Features users ask for most in other code-graph tools, rebuilt the zero-dependency way:

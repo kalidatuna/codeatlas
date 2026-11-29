@@ -42,6 +42,68 @@
   let dragStart = { x: 0, y: 0 };
   let pointerDownPos = { x: 0, y: 0 };
   let didDrag = false;
+  let panWithSecondary = false; // right/middle button or Ctrl+left: pan, never clear selection
+
+  // Resizable side panels (desktop). Widths are a per-viewer convenience kept in localStorage.
+  const PANEL_DEFAULTS = { sidebar: 250, inspector: 340 };
+  function loadPanelWidths() {
+    try {
+      const saved = JSON.parse(localStorage.getItem('codeatlas:panels') || '{}');
+      return {
+        sidebar: Number.isFinite(saved.sidebar) ? saved.sidebar : PANEL_DEFAULTS.sidebar,
+        inspector: Number.isFinite(saved.inspector) ? saved.inspector : PANEL_DEFAULTS.inspector,
+      };
+    } catch {
+      return { ...PANEL_DEFAULTS };
+    }
+  }
+  let panelWidths = $state(loadPanelWidths());
+  let resizing = $state(null); // 'sidebar' | 'inspector' | null
+
+  function savePanelWidths() {
+    try {
+      localStorage.setItem('codeatlas:panels', JSON.stringify(panelWidths));
+    } catch {
+      /* private mode or blocked storage: widths simply reset next time */
+    }
+  }
+
+  function startResize(e, which) {
+    e.preventDefault();
+    resizing = which;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+  }
+
+  function onResizeMove(e) {
+    if (!resizing) return;
+    const max = Math.max(260, window.innerWidth * 0.45);
+    const width = resizing === 'sidebar' ? e.clientX : window.innerWidth - e.clientX;
+    panelWidths = { ...panelWidths, [resizing]: Math.round(Math.min(max, Math.max(170, width))) };
+  }
+
+  function endResize() {
+    if (!resizing) return;
+    resizing = null;
+    savePanelWidths();
+  }
+
+  function resetPanel(which) {
+    panelWidths = { ...panelWidths, [which]: PANEL_DEFAULTS[which] };
+    savePanelWidths();
+  }
+
+  function isPanGesture(e) {
+    return e.button === 1 || e.button === 2 || (e.button === 0 && (e.ctrlKey || e.metaKey));
+  }
+
+  function startPan(e) {
+    draggingCanvas = true;
+    draggingNode = null;
+    didDrag = false;
+    panWithSecondary = isPanGesture(e);
+    pointerDownPos = { x: e.clientX, y: e.clientY };
+    dragStart = { x: e.clientX - pan.x, y: e.clientY - pan.y };
+  }
   let canvasEl = $state(null);
   let svgEl = $state(null);
 
@@ -916,14 +978,17 @@
       didDrag = true;
       return;
     }
+    if (isPanGesture(e)) {
+      e.preventDefault();
+      startPan(e);
+      return;
+    }
     if (e.target.closest('[data-node-id]')) return;
-    draggingCanvas = true;
-    didDrag = false;
-    pointerDownPos = { x: e.clientX, y: e.clientY };
-    dragStart = { x: e.clientX - pan.x, y: e.clientY - pan.y };
+    startPan(e);
   }
 
   function onNodePointerDown(e, nodeId) {
+    if (isPanGesture(e)) return; // let the canvas pan even when the press starts on a node
     e.stopPropagation();
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (activePointers.size === 2 && canvasEl) {
@@ -985,7 +1050,7 @@
       draggingNode = null;
       return;
     }
-    if (draggingCanvas && !didDrag) {
+    if (draggingCanvas && !didDrag && !panWithSecondary) {
       selectedId = null;
       pathTargetId = '';
       highlightedCycle = null;
@@ -993,6 +1058,7 @@
     }
     draggingCanvas = false;
     draggingNode = null;
+    panWithSecondary = false;
   }
 
   function exportSvg() {
@@ -1163,7 +1229,12 @@
     </div>
   </header>
 
-  <main class="workspace">
+  <main
+    class="workspace"
+    class:resizing={Boolean(resizing)}
+    style:--sidebar-w={`${panelWidths.sidebar}px`}
+    style:--inspector-w={`${panelWidths.inspector}px`}
+  >
     <aside class="sidebar">
       {#if graph}
         <div class="tabs">
@@ -1360,12 +1431,28 @@
     </aside>
 
     <div
+      class="splitter"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize the left panel (double-click to reset)"
+      class:active={resizing === 'sidebar'}
+      onpointerdown={(e) => startResize(e, 'sidebar')}
+      onpointermove={onResizeMove}
+      onpointerup={endResize}
+      onpointercancel={endResize}
+      ondblclick={() => resetPanel('sidebar')}
+    ></div>
+
+    <div
       class="canvas-wrap"
+      class:panning={draggingCanvas}
       role="application"
       aria-label="Interactive call graph canvas"
       bind:this={canvasEl}
       onwheel={onWheel}
       onpointerdown={onCanvasPointerDown}
+      oncontextmenu={(e) => e.preventDefault()}
+      onauxclick={(e) => e.preventDefault()}
     >
       {#if loading && !graph}
         <div class="center-msg">Scanning repository...</div>
@@ -1504,6 +1591,19 @@
         </div>
       {/if}
     </div>
+
+    <div
+      class="splitter"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize the right panel (double-click to reset)"
+      class:active={resizing === 'inspector'}
+      onpointerdown={(e) => startResize(e, 'inspector')}
+      onpointermove={onResizeMove}
+      onpointerup={endResize}
+      onpointercancel={endResize}
+      ondblclick={() => resetPanel('inspector')}
+    ></div>
 
     <aside class="inspector">
       {#if selectedNode}
@@ -1664,7 +1764,7 @@
               {/if}
             </div>
           {/if}
-          <p class="muted">Scroll to zoom, drag to pan. Labels appear as you zoom in.</p>
+          <p class="muted">Scroll to zoom. Drag the background, or hold the right mouse button (or Ctrl + left click) anywhere to pan. Drag the panel edges to resize them. Labels appear as you zoom in.</p>
         </div>
       {/if}
     </aside>
@@ -1820,7 +1920,7 @@
 
   .workspace {
     display: grid;
-    grid-template-columns: 250px 1fr 340px;
+    grid-template-columns: var(--sidebar-w, 250px) 6px minmax(0, 1fr) 6px var(--inspector-w, 340px);
     flex: 1;
     min-height: 0;
   }
@@ -2162,7 +2262,8 @@
 
   /* Presentation mode */
   .present .sidebar,
-  .present .controls {
+  .present .controls,
+  .present .splitter {
     display: none;
   }
   .present .workspace {
@@ -2419,5 +2520,30 @@
   }
   .meta-line strong.hot {
     color: #fb923c;
+  }
+
+  .splitter {
+    cursor: col-resize;
+    background: #0b1120;
+    border-left: 1px solid #1e293b;
+    border-right: 1px solid #1e293b;
+    touch-action: none;
+    transition: background 0.15s;
+  }
+  .splitter:hover,
+  .splitter.active {
+    background: #1e3a5f;
+  }
+  .workspace.resizing {
+    cursor: col-resize;
+    user-select: none;
+  }
+  .canvas-wrap.panning {
+    cursor: grabbing;
+  }
+  @media (max-width: 900px) {
+    .splitter {
+      display: none;
+    }
   }
 </style>
