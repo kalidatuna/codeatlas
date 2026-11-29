@@ -94,6 +94,8 @@ codeatlas serve .
 codeatlas serve /path/to/repo --port 4173 --no-open
 ```
 
+The UI server listens on `127.0.0.1` only, previews nothing but the scanned source files, and refuses requests from other websites (no CORS, Host-header and `Sec-Fetch-Site` checks). Passing `--host 0.0.0.0` exposes your source code to everyone on the network.
+
 ### 3. Export Graph (`export`)
 
 ```bash
