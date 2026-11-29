@@ -135,3 +135,71 @@ def test_untyped_receiver_unique_method_ignores_test_fakes(tmp_path: Path) -> No
     }))
     assert ("client.py::call", "app.py::Flask.app_context") in edges
     assert ("client.py::call", "tests/fakes.py::FakeSession.post") not in edges
+
+
+def test_setup_writes_and_merges_agent_configs(tmp_path: Path) -> None:
+    import json
+
+    from codeatlas.cli import main
+
+    (tmp_path / ".mcp.json").write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}), encoding="utf-8")
+    assert main(["setup", "--path", str(tmp_path)]) == 0
+    claude = json.loads((tmp_path / ".mcp.json").read_text(encoding="utf-8"))
+    assert set(claude["mcpServers"]) == {"other", "codeatlas"}
+    assert "mcp" in claude["mcpServers"]["codeatlas"]["args"]
+    vscode = json.loads((tmp_path / ".vscode/mcp.json").read_text(encoding="utf-8"))
+    assert vscode["servers"]["codeatlas"]["type"] == "stdio"
+    assert (tmp_path / ".cursor/mcp.json").is_file()
+    assert main(["setup", "claude", "--path", str(tmp_path)]) == 0  # idempotent
+    (tmp_path / ".cursor/mcp.json").write_text("{broken", encoding="utf-8")
+    assert main(["setup", "cursor", "--path", str(tmp_path)]) == 1
+
+
+def test_complexity_bridges_test_gaps_and_pytest_ids(tmp_path: Path) -> None:
+    from codeatlas.analysis import bridge_symbols, compute_impact, pytest_node_ids, untested_hotspots
+
+    root = _write(tmp_path, {
+        "app.py": (
+            "def branchy(x):\n"
+            "    if x and x > 1 or x < -1:\n        return 1\n"
+            "    for i in range(x):\n        if i:\n            pass\n"
+            "    return 0\n\n"
+            "def a():\n    return hub()\n\ndef b():\n    return hub()\n\n"
+            "def hub():\n    return leaf()\n\ndef leaf():\n    return 1\n\n"
+            "def used():\n    return 1\n\n"
+            + "".join(f"def u{i}():\n    return used()\n\n" for i in range(6))
+        ),
+        "tests/test_app.py": "from app import a, branchy\n\nclass TestA:\n    def test_a(self):\n        a()\n\ndef test_b():\n    branchy(2)\n",
+    })
+    graph = scan_directory(root)
+    nodes = {n.name: n for n in graph.nodes}
+    assert nodes["branchy"].complexity == 6 and nodes["leaf"].complexity == 1
+    assert bridge_symbols(graph)[0]["name"] == "hub"
+    assert [g["name"] for g in untested_hotspots(graph)] == ["used"]
+    impact = compute_impact(graph, symbol_queries=["leaf"], use_git=False)
+    assert pytest_node_ids(impact, graph) == ["tests/test_app.py::TestA::test_a"]
+
+
+def test_dot_and_graphml_exports_are_well_formed(tmp_path: Path) -> None:
+    import xml.dom.minidom
+
+    root = _write(tmp_path, {"m.py": 'def a():\n    return b()\n\ndef b():\n    return "<&>"\n'})
+    graph = scan_directory(root)
+    dot = graph.to_dot()
+    assert dot.startswith("digraph") and '"m.py::a" -> "m.py::b"' in dot
+    doc = xml.dom.minidom.parseString(graph.to_graphml())
+    assert len(doc.getElementsByTagName("node")) == 2 and len(doc.getElementsByTagName("edge")) == 1
+
+
+def test_parse_cache_returns_fresh_symbols(tmp_path: Path) -> None:
+    root = _write(tmp_path, {"m.py": "def a():\n    return b()\n\ndef b():\n    return 1\n"})
+    g1 = scan_directory(root)
+    g2 = scan_directory(root)
+    assert [(n.id, n.fan_in, n.ref_count) for n in g1.nodes] == [(n.id, n.fan_in, n.ref_count) for n in g2.nodes]
+    (root / "m.py").write_text("def a():\n    return 1\n\ndef b():\n    return a()\n", encoding="utf-8")
+    import os
+    import time as _t
+
+    os.utime(root / "m.py", (_t.time() + 10, _t.time() + 10))
+    g3 = scan_directory(root)
+    assert {(e.source, e.target) for e in g3.edges} == {("m.py::b", "m.py::a")}

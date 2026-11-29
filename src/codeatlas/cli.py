@@ -22,8 +22,11 @@ from .analysis import (
     format_impact_markdown,
     format_impact_text,
     load_config,
+    bridge_symbols,
     load_graph_from_json,
     parse_rule_spec,
+    pytest_node_ids,
+    untested_hotspots,
     scan_git_ref,
     validate_git_ref,
 )
@@ -78,6 +81,22 @@ def _print_summary(root: Path, extra_ignores: list[str]) -> int:
                 f"[in: {hub['fan_in']}, out: {hub['fan_out']}]"
             )
 
+    bridges = bridge_symbols(graph, top=5)
+    if bridges:
+        print("\nChokepoints (on the most call paths):")
+        for b in bridges:
+            print(f"  - {b['name']} ({b['file']})  [betweenness: {b['betweenness']:.0f}]")
+    gaps = untested_hotspots(graph, top=5)
+    if gaps:
+        print("\nTest gaps (heavily used, no test reaches them):")
+        for g in gaps:
+            print(f"  - {g['name']} ({g['file']})  [in: {g['fan_in']}]")
+    complex_fns = sorted((n for n in graph.nodes if n.complexity >= 10), key=lambda n: -n.complexity)[:5]
+    if complex_fns:
+        print("\nMost complex functions:")
+        for n in complex_fns:
+            print(f"  - {n.name} ({n.file}:{n.start_line})  [complexity: {n.complexity}]")
+
     if graph.cycles:
         print("\nCircular Call Groups:")
         for idx, comp in enumerate(graph.cycles[:5], start=1):
@@ -115,6 +134,10 @@ def _handle_export(
         rendered = render_badge(graph.stats()["health_score"])
     elif normalized in {"card", "story"}:
         rendered = render_card(graph, title=title, vertical=normalized == "story")
+    elif normalized == "dot":
+        rendered = graph.to_dot()
+    elif normalized == "graphml":
+        rendered = graph.to_graphml()
     elif normalized == "mermaid":
         rendered = graph.to_mermaid()
     elif normalized == "html":
@@ -154,7 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("path", nargs="?", default=".", help="Target repository path (default: .)")
     p_export.add_argument(
         "--format",
-        choices=("json", "mermaid", "mmd", "html", "markdown", "md", "site", "badge", "card", "story"),
+        choices=("json", "mermaid", "mmd", "html", "markdown", "md", "site", "badge", "card", "story", "dot", "graphml"),
         default="json",
         help=(
             "Output format (site = interactive static site for GitHub Pages, badge = SVG health badge, "
@@ -178,7 +201,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_impact.add_argument("--file", dest="files", action="append", default=[], help="Changed file path (repeatable)")
     p_impact.add_argument("--symbol", dest="symbols", action="append", default=[], help="Changed symbol name/id (repeatable)")
     p_impact.add_argument("--depth", type=int, default=8, help="Max upstream traversal depth (default: 8)")
-    p_impact.add_argument("--format", choices=("text", "json", "markdown", "md"), default="text", help="Output format")
+    p_impact.add_argument(
+        "--format",
+        choices=("text", "json", "markdown", "md", "pytest"),
+        default="text",
+        help="Output format (pytest = affected test node IDs, one per line: pytest $(codeatlas impact --format pytest))",
+    )
 
     p_check = sub.add_parser("check", help="Run architectural CI checks (cycles, health score, boundary rules).")
     p_check.add_argument("path", nargs="?", default=".", help="Target repository path (default: .)")
@@ -201,6 +229,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--format", choices=("text", "json", "markdown", "md"), default="text", help="Output format")
     p_diff.add_argument("--fail-on-new-cycles", action="store_true", help="Exit 2 if new circular dependencies were introduced")
     p_diff.add_argument("--fail-on-health-drop", action="store_true", help="Exit 2 if health score decreased")
+
+    p_setup = sub.add_parser("setup", help="Register the CodeAtlas MCP server with Claude Code, Cursor or VS Code in this project.")
+    p_setup.add_argument("clients", nargs="*", choices=["claude", "cursor", "vscode", "all"], default=["all"],
+                         help="Which agents to configure (default: all)")
+    p_setup.add_argument("--path", default=".", help="Project root (default: .)")
+    p_setup.add_argument("--dry-run", action="store_true", help="Show what would be written")
 
     p_init = sub.add_parser("init", help="Write a starter .codeatlas.toml tuned to this repository.")
     p_init.add_argument("path", nargs="?", default=".", help="Target repository path (default: .)")
@@ -247,13 +281,26 @@ def _configure_output() -> None:
 def main(argv: list[str] | None = None) -> int:
     _configure_output()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    known_cmds = {"scan", "serve", "export", "impact", "check", "diff", "mcp", "init"}
+    known_cmds = {"scan", "serve", "export", "impact", "check", "diff", "mcp", "init", "setup"}
     if not raw_argv or (not raw_argv[0].startswith("-") and raw_argv[0] not in known_cmds):
         raw_argv = ["scan", *raw_argv]
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
 
+    if args.command == "setup":
+        from .setup_clients import CLIENTS, apply
+
+        chosen = list(CLIENTS) if "all" in args.clients else list(dict.fromkeys(args.clients))
+        try:
+            for line in apply(Path(args.path), chosen, dry_run=args.dry_run):
+                print(line)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if not args.dry_run:
+            print("Restart your agent (or reload MCP servers) to pick up CodeAtlas.")
+        return 0
     if args.command == "mcp" and args.path is None:
         args.path = os.environ.get("CLAUDE_PROJECT_DIR") or "."
     target = Path(args.path)
@@ -314,7 +361,10 @@ def main(argv: list[str] | None = None) -> int:
             max_depth=max(1, min(20, args.depth)),
         )
         fmt = {"md": "markdown"}.get(args.format, args.format)
-        if fmt == "json":
+        if fmt == "pytest":
+            for node_id in pytest_node_ids(impact, graph):
+                print(node_id)
+        elif fmt == "json":
             print(dump_json(impact))
         elif fmt == "markdown":
             print(format_impact_markdown(impact))

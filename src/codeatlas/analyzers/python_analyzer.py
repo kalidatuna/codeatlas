@@ -123,6 +123,28 @@ def _inherited_attr_type(cls: str, attr: str, attr_types: dict[str, dict[str, st
 
 
 
+_DECISION_NODES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.IfExp, ast.ExceptHandler, ast.Assert, ast.comprehension, ast.With, ast.AsyncWith)
+
+
+def cyclomatic_complexity(func: ast.AST) -> int:
+    """McCabe complexity: 1 + branches (if/for/while/except/ternary/comprehension/with/assert,
+    `and`/`or` operands, `match` cases). Nested functions are measured separately."""
+    score = 1
+    todo = list(ast.iter_child_nodes(func))
+    while todo:
+        n = todo.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(n, _DECISION_NODES):
+            score += 1
+        elif isinstance(n, ast.BoolOp):
+            score += len(n.values) - 1
+        elif hasattr(ast, "match_case") and isinstance(n, ast.match_case):
+            score += 1
+        todo.extend(ast.iter_child_nodes(n))
+    return score
+
+
 _SKIP_RETURN_TYPES = frozenset(
     {"Any", "object", "bool", "int", "str", "float", "bytes", "dict", "list", "tuple", "set", "Self"}
 )
@@ -477,6 +499,7 @@ def analyze_python(source: str, rel_path: str) -> ParsedFile:
             name = node.name  # type: ignore[attr-defined]
             scope_names.append(name)
             sym_id = add_symbol(node, name, kind, parent)
+            sym_by_id[sym_id].complexity = max(sym_by_id[sym_id].complexity, cyclomatic_complexity(node))
             raw_calls.setdefault(sym_id, [])
             func_stack.append(sym_id)
             vt: dict[str, str] = {}

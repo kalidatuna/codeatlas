@@ -23,6 +23,8 @@ class SymbolNode:
     fan_out: int = 0
     # Non-call references (callbacks, decorators, module-level calls, dunder/test hooks).
     ref_count: int = 0
+    # McCabe cyclomatic complexity (1 + decision points); 0 when the language is not measured.
+    complexity: int = 0
 
     @property
     def is_unreferenced(self) -> bool:
@@ -144,6 +146,49 @@ class CodeGraph:
         if len(lines) == 1:
             lines.append('    empty["No call edges detected"]')
         return "\n".join(lines)
+
+    def to_dot(self) -> str:
+        """Graphviz DOT: one cluster per file, edges weighted by call count."""
+        def q(text: str) -> str:
+            return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+        lines = ["digraph codeatlas {", "  rankdir=LR;", '  node [shape=box, fontname="Helvetica", fontsize=10];']
+        by_file: dict[str, list[SymbolNode]] = {}
+        for n in self.nodes:
+            by_file.setdefault(n.file, []).append(n)
+        for i, (file, nodes) in enumerate(sorted(by_file.items())):
+            lines.append(f"  subgraph cluster_{i} {{")
+            lines.append(f"    label={q(file)};")
+            for n in nodes:
+                lines.append(f"    {q(n.id)} [label={q(n.name)}];")
+            lines.append("  }")
+        for e in self.edges:
+            lines.append(f"  {q(e.source)} -> {q(e.target)} [weight={e.call_count}];")
+        lines.append("}")
+        return "\n".join(lines)
+
+    def to_graphml(self) -> str:
+        """GraphML for Gephi, yEd, Cytoscape and networkx."""
+        from xml.sax.saxutils import escape, quoteattr
+
+        keys = [("name", "string"), ("kind", "string"), ("file", "string"), ("language", "string"),
+                ("start_line", "int"), ("fan_in", "int"), ("fan_out", "int"), ("complexity", "int")]
+        out = ['<?xml version="1.0" encoding="UTF-8"?>',
+               '<graphml xmlns="http://graphml.graphdrawing.org/xmlns">']
+        for k, t in keys:
+            out.append(f'  <key id="{k}" for="node" attr.name="{k}" attr.type="{t}"/>')
+        out.append('  <key id="calls" for="edge" attr.name="calls" attr.type="int"/>')
+        out.append('  <graph edgedefault="directed">')
+        for n in self.nodes:
+            out.append(f"    <node id={quoteattr(n.id)}>")
+            for k, _t in keys:
+                out.append(f'      <data key="{k}">{escape(str(getattr(n, k)))}</data>')
+            out.append("    </node>")
+        for e in self.edges:
+            out.append(f'    <edge source={quoteattr(e.source)} target={quoteattr(e.target)}><data key="calls">{e.call_count}</data></edge>')
+        out.append("  </graph>")
+        out.append("</graphml>")
+        return "\n".join(out)
 
     def to_markdown(self, max_hubs: int = 8) -> str:
         """Render a concise GitHub-flavored Markdown architectural report."""

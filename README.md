@@ -15,7 +15,7 @@
 
 ```bash
 uvx codeatlas-viz serve .                              # interactive map of the current repo, no install
-claude mcp add codeatlas -- uvx codeatlas-viz mcp      # give Claude Code the map + a self-check tool
+codeatlas setup                                        # register the MCP server for Claude Code, Cursor and VS Code
 ```
 
 <!-- mcp-name: io.github.kutyfuty/codeatlas -->
@@ -35,6 +35,25 @@ I built CodeAtlas for my own projects and test every release on them. Numbers be
 | **django/django** ([live demo](https://kutyfuty.github.io/codeatlas/demo/django/)) | Python | 3,004 / 558,059 | 9 s | 63 cycles; production hubs `ValidationError`, `ImproperlyConfigured` once tests are hidden |
 
 Framework awareness is what makes these numbers useful: discord.py cogs, axum handlers passed to routers, `impl Trait for` blocks, Svelte `onclick={save}`, Cloudflare `onRequest`, `getattr(self, "fire")` and pytest tests are recognised, so on the same projects version 0.4.1 reported **1,220 / 362 / 222** "dead" functions, almost all false alarms.
+
+## What people look for, and where CodeAtlas stands
+
+From the features and open issues of the most popular code-graph tools (November 2026), these are what users ask for most:
+
+| Users want | CodeAtlas |
+|---|---|
+| Correct call edges (the #1 complaint in other tools' issues) | Measured: 99% precision, 88–90% recall on Flask/Click ([bench](bench/)); framework-aware dead code |
+| Blast radius of a change, with risk | `impact`, MCP `blast_radius` / `check_changes`, LOW→CRITICAL risk with reasons |
+| Which tests to run | `pytest $(codeatlas impact --diff origin/main --format pytest)` |
+| Hubs, chokepoints, hotspots | `scan`: most called, chokepoints (betweenness), most complex, test gaps |
+| Graph that stays fresh while an agent edits | MCP refreshes itself; unchanged files are never re-parsed (Django rescan 15 s → 2 s) |
+| One-command agent setup | `codeatlas setup` (Claude Code, Cursor, VS Code) or the Claude Code plugin |
+| Small, bounded MCP replies | 11 tools; long lists cut with exact totals (a Django blast radius: 1.7 MB → 27 KB) |
+| Interactive visualization | `serve`, static site export, phone-friendly, folder overview and focus mode |
+| PR comment and CI gate | GitHub Action + `check --baseline`: fail only on new cycles / layer violations |
+| Exports | JSON, HTML, Markdown, Mermaid, DOT (Graphviz), GraphML (Gephi, yEd), cards |
+
+Deliberately out of scope: rename/refactor (use your editor's language server) and semantic/embedding search (CodeAtlas has no model or index to keep in sync).
 
 ## Why CodeAtlas
 
@@ -57,6 +76,8 @@ codeatlas scan .                 # terminal summary: hubs, cycles, health score
 codeatlas serve .                # interactive UI at http://127.0.0.1:4173
 codeatlas impact .               # blast radius + risk level of your uncommitted changes
 codeatlas init                   # write .codeatlas.toml: today's baseline + suggested layer rules
+codeatlas setup                  # register the MCP server for Claude Code, Cursor and VS Code
+pytest $(codeatlas impact --diff origin/main --format pytest)   # run only the tests your change reaches
 codeatlas check . --baseline origin/main   # CI gate: fail only on NEW cycles / rule violations
 ```
 
@@ -180,7 +201,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: kutyfuty/codeatlas@v0.8.0
+      - uses: kutyfuty/codeatlas@v0.9.0
         with:
           baseline-only: "true"
           comment-on-pr: "true"
@@ -206,6 +227,8 @@ codeatlas export . --format html -o report.html
 codeatlas export . --format markdown -o SUMMARY.md
 codeatlas export . --format mermaid -o architecture.mmd
 codeatlas export . --format json -o graph.json
+codeatlas export . --format dot -o graph.dot          # Graphviz
+codeatlas export . --format graphml -o graph.graphml  # Gephi, yEd, Cytoscape, networkx
 ```
 
 Exports never contain your local absolute paths. The site only includes source code if you pass `--embed-source`.

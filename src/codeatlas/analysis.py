@@ -579,6 +579,7 @@ def compute_impact(
         entrypoints=len(affected_entrypoints),
         tests=len(affected_tests),
         max_changed_fan_in=max((n.fan_in for n in seed_nodes.values()), default=0),
+        max_changed_complexity=max((n.complexity for n in seed_nodes.values()), default=0),
     )
     affected_entrypoints.sort(key=lambda item: (item["hop"], item["id"]))
     affected_tests.sort(key=lambda item: (item["hop"], item["id"]))
@@ -621,6 +622,7 @@ def assess_risk(
     entrypoints: int,
     tests: int,
     max_changed_fan_in: int,
+    max_changed_complexity: int = 0,
 ) -> dict[str, Any]:
     """Summarise how risky a change is from its blast radius (LOW / MEDIUM / HIGH / CRITICAL).
 
@@ -655,6 +657,12 @@ def assess_risk(
     elif max_changed_fan_in >= 8:
         score += 1
         reasons.append(f"a changed symbol is called from {max_changed_fan_in} places")
+    if max_changed_complexity >= 20:
+        score += 2
+        reasons.append(f"a changed function is very complex (cyclomatic complexity {max_changed_complexity})")
+    elif max_changed_complexity >= 10:
+        score += 1
+        reasons.append(f"a changed function is complex (cyclomatic complexity {max_changed_complexity})")
     if changed_symbols and tests == 0:
         score += 2
         reasons.append("no test reaches the changed code")
@@ -662,6 +670,101 @@ def assess_risk(
     if not changed_symbols:
         level, reasons = "NONE", ["no analysed symbols changed"]
     return {"level": level, "score": score, "reasons": reasons}
+
+
+def pytest_node_ids(impact: dict[str, Any], graph: CodeGraph) -> list[str]:
+    """Affected tests as pytest node IDs (`tests/test_x.py::TestCls::test_y`) for
+    `pytest $(codeatlas impact --diff origin/main --format pytest)`."""
+    nodes = {n.id: n for n in graph.nodes}
+    ids: list[str] = []
+    seen: set[str] = set()
+    for t in impact.get("affected_tests", []):
+        n = nodes.get(t["id"])
+        if n is None or n.language != "python" or not n.name.startswith("test"):
+            continue
+        qual = n.id.split("::", 1)[1]
+        parts = qual.split(".")
+        if len(parts) > 2:
+            continue  # nested helper inside a test, not collectable
+        node_id = f"{n.file}::{'::'.join(parts)}"
+        if node_id not in seen:
+            seen.add(node_id)
+            ids.append(node_id)
+    return ids
+
+
+def untested_hotspots(graph: CodeGraph, min_fan_in: int = 5, top: int = 15) -> list[dict[str, Any]]:
+    """Test gaps: heavily used production functions that no test reaches through the call graph."""
+    adj: dict[str, list[str]] = defaultdict(list)
+    for e in graph.edges:
+        adj[e.source].append(e.target)
+    tests = [n.id for n in graph.nodes if is_test_path(n.file) or n.name.startswith("test_")]
+    if not tests:
+        return []
+    reached: set[str] = set(tests)
+    queue = deque(tests)
+    while queue:
+        cur = queue.popleft()
+        for nxt in adj.get(cur, ()):
+            if nxt not in reached:
+                reached.add(nxt)
+                queue.append(nxt)
+    gaps = [
+        n for n in graph.nodes
+        if n.kind != "class" and n.fan_in >= min_fan_in and n.id not in reached and not is_test_path(n.file)
+    ]
+    gaps.sort(key=lambda n: (-n.fan_in, -n.complexity))
+    return [
+        {"id": n.id, "name": n.name, "file": n.file, "line": n.start_line, "fan_in": n.fan_in, "complexity": n.complexity}
+        for n in gaps[:top]
+    ]
+
+
+def bridge_symbols(graph: CodeGraph, top: int = 10, max_sources: int = 400) -> list[dict[str, Any]]:
+    """Chokepoints: symbols that lie on the most shortest call paths (betweenness centrality,
+    Brandes' algorithm; sampled sources on big graphs). Breaking or changing these cuts the
+    architecture in two, even when their own fan-in is modest."""
+    adj: dict[str, list[str]] = defaultdict(list)
+    for e in graph.edges:
+        if e.source != e.target:
+            adj[e.source].append(e.target)
+    ids = [n.id for n in graph.nodes if n.kind != "class"]
+    if not ids:
+        return []
+    sources = ids if len(ids) <= max_sources else [ids[i] for i in range(0, len(ids), max(1, len(ids) // max_sources))]
+    score: dict[str, float] = defaultdict(float)
+    for s in sources:
+        stack: list[str] = []
+        preds: dict[str, list[str]] = defaultdict(list)
+        sigma: dict[str, int] = defaultdict(int)
+        dist: dict[str, int] = {s: 0}
+        sigma[s] = 1
+        queue = deque([s])
+        while queue:
+            v = queue.popleft()
+            stack.append(v)
+            for w in adj.get(v, ()):
+                if w not in dist:
+                    dist[w] = dist[v] + 1
+                    queue.append(w)
+                if dist[w] == dist[v] + 1:
+                    sigma[w] += sigma[v]
+                    preds[w].append(v)
+        delta: dict[str, float] = defaultdict(float)
+        while stack:
+            w = stack.pop()
+            for v in preds[w]:
+                delta[v] += sigma[v] / sigma[w] * (1 + delta[w])
+            if w != s:
+                score[w] += delta[w]
+    nodes = {n.id: n for n in graph.nodes}
+    scale = len(ids) / len(sources)
+    ranked = sorted(score.items(), key=lambda kv: -kv[1])[:top]
+    return [
+        {"id": nid, "name": nodes[nid].name, "file": nodes[nid].file, "line": nodes[nid].start_line,
+         "betweenness": round(val * scale, 1), "fan_in": nodes[nid].fan_in, "fan_out": nodes[nid].fan_out}
+        for nid, val in ranked if val > 0
+    ]
 
 
 def format_impact_markdown(impact: dict[str, Any]) -> str:
@@ -769,6 +872,7 @@ def load_graph_from_json(json_path: Path) -> CodeGraph:
                 fan_in=int(n.get("fan_in", 0)),
                 fan_out=int(n.get("fan_out", 0)),
                 ref_count=int(n.get("ref_count", 0)),
+                complexity=int(n.get("complexity", 0)),
             )
             for n in raw.get("nodes", [])
         ]

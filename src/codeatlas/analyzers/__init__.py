@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+from collections import OrderedDict
 from pathlib import Path
 
 from .base import ParsedFile
@@ -60,14 +62,47 @@ def is_generated_source(source: str) -> bool:
     return any(marker in head for marker in _GENERATED_MARKERS)
 
 
+# Parse cache for rescans in long-running processes (MCP auto-refresh, `serve` rescans):
+# unchanged files (same mtime and size) are not parsed again. Entries are pristine copies;
+# the scanner mutates fan-in/out and ref counts on the copies it receives.
+_CACHE_MAX = 20_000
+_parse_cache: OrderedDict[tuple, tuple[str, int, ParsedFile] | None] = OrderedDict()
+
+
+def _fresh(result: tuple[str, int, ParsedFile] | None) -> tuple[str, int, ParsedFile] | None:
+    if result is None:
+        return None
+    lang, lines, parsed = result
+    return lang, lines, dataclasses.replace(parsed, symbols=[dataclasses.replace(s) for s in parsed.symbols])
+
+
+def clear_parse_cache() -> None:
+    _parse_cache.clear()
+
+
 def analyze_file(path: Path, rel_path: str) -> tuple[str, int, ParsedFile] | None:
-    """Analyze a source file if its extension is supported."""
+    """Analyze a source file if its extension is supported (cached by path, mtime and size)."""
     lang = EXTENSION_LANGUAGE.get(path.suffix.lower())
     if not lang:
         return None
-
     try:
-        if path.stat().st_size > MAX_ANALYZE_BYTES:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (str(path), rel_path, st.st_mtime_ns, st.st_size, has_treesitter())
+    if key in _parse_cache:
+        _parse_cache.move_to_end(key)
+        return _fresh(_parse_cache[key])
+    result = _analyze_uncached(path, rel_path, lang, st.st_size)
+    _parse_cache[key] = _fresh(result)
+    if len(_parse_cache) > _CACHE_MAX:
+        _parse_cache.popitem(last=False)
+    return result
+
+
+def _analyze_uncached(path: Path, rel_path: str, lang: str, size: int) -> tuple[str, int, ParsedFile] | None:
+    try:
+        if size > MAX_ANALYZE_BYTES:
             return None
         source = path.read_text(encoding="utf-8", errors="replace")
     except OSError:

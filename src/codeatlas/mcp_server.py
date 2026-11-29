@@ -10,18 +10,43 @@ from typing import Any, TextIO
 from . import __version__
 from .analysis import (
     compare_graphs,
+    bridge_symbols,
     compute_impact,
+    untested_hotspots,
     evaluate_check,
     load_config,
     resolve_symbols,
     scan_git_ref,
     shortest_path,
+    pytest_node_ids,
     validate_git_ref,
 )
 from .models import CodeGraph
 from .scanner import scan_directory
 
 PROTOCOL_VERSION = "2024-11-05"
+
+
+def _limit(arguments: dict[str, Any], default: int) -> int:
+    try:
+        return max(1, min(500, int(arguments.get("limit") or default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _bounded_impact(impact: dict[str, Any], limit: int, graph: CodeGraph) -> dict[str, Any]:
+    """Keep blast-radius replies small for agents: totals stay exact, long lists are cut to
+    the closest `limit` items (a hub can have thousands of transitive callers)."""
+    slim_keys = ("id", "file", "start_line", "hop", "fan_in")
+    out = {k: v for k, v in impact.items() if k not in {"impacted_symbols", "affected_entrypoints", "affected_tests", "impacted_files"}}
+    for key in ("impacted_symbols", "affected_entrypoints", "affected_tests"):
+        items = impact.get(key, [])
+        out[key] = [{k: it[k] for k in slim_keys if k in it} for it in items[:limit]]
+        out[f"{key}_truncated"] = max(0, len(items) - limit)
+    files = impact.get("impacted_files", [])
+    out["impacted_files"] = files[: limit * 2]
+    out["pytest"] = pytest_node_ids(impact, graph)[:limit]
+    return out
 
 
 class UnknownToolError(LookupError):
@@ -32,7 +57,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
     return [
         {
             "name": "get_overview",
-            "description": "Get repository call-graph summary: file/symbol/edge counts, languages, health score, top hubs, and cycles.",
+            "description": "Get repository call-graph summary: counts, languages, health score, top hubs, chokepoints (betweenness), most complex functions and cycles.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         },
         {
@@ -53,7 +78,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "description": "Find all functions/methods calling a given symbol id or name.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"symbol": {"type": "string", "description": "Symbol id or name"}},
+                "properties": {
+                    "symbol": {"type": "string", "description": "Symbol id or name"},
+                    "limit": {"type": "integer", "default": 50},
+                },
                 "required": ["symbol"],
             },
         },
@@ -62,7 +90,10 @@ def _tool_definitions() -> list[dict[str, Any]]:
             "description": "Find all functions/methods called by a given symbol id or name.",
             "inputSchema": {
                 "type": "object",
-                "properties": {"symbol": {"type": "string", "description": "Symbol id or name"}},
+                "properties": {
+                    "symbol": {"type": "string", "description": "Symbol id or name"},
+                    "limit": {"type": "integer", "default": 50},
+                },
                 "required": ["symbol"],
             },
         },
@@ -88,6 +119,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                     "symbol": {"type": "string", "description": "Optional symbol id or name"},
                     "git_ref": {"type": "string", "description": "Optional git diff ref"},
                     "max_depth": {"type": "integer", "default": 8},
+                    "limit": {"type": "integer", "default": 40, "description": "Max items per list (totals stay exact)"},
                 },
             },
         },
@@ -189,7 +221,7 @@ class CodeAtlasMCPServer:
         if self._graph is None or self._compute_fingerprint() != self._fingerprint:
             self._scan()
 
-    def _neighbors(self, query: str, direction: str) -> dict[str, Any]:
+    def _neighbors(self, query: str, direction: str, limit: int = 50) -> dict[str, Any]:
         matches = resolve_symbols(self.graph, query)
         if not matches:
             return {"found": False, "error": f"Symbol not found: {query}", "matches": []}
@@ -212,11 +244,13 @@ class CodeAtlasMCPServer:
                         "call_count": edge.call_count,
                     })
             key = "callers" if direction == "in" else "callees"
+            related.sort(key=lambda r: -r["call_count"])
             results.append({
                 "symbol": sym.id,
                 "file": sym.file,
                 "line": sym.start_line,
-                key: related,
+                f"total_{key}": len(related),
+                key: related[:limit],
             })
         return {"found": True, "results": results}
 
@@ -281,6 +315,7 @@ class CodeAtlasMCPServer:
                     "changed_files": impact["changed_files"],
                     "impacted_symbols": [s["id"] for s in impact["impacted_symbols"][:30]],
                     "affected_tests": [t["id"] for t in impact["affected_tests"][:30]],
+                    "pytest": pytest_node_ids(impact, self.graph)[:50],
                 },
             }
 
@@ -313,7 +348,17 @@ class CodeAtlasMCPServer:
             }
 
         if name == "get_overview":
-            return {"root": self.graph.root, "stats": self.graph.stats(), "cycles": self.graph.cycles}
+            complex_fns = sorted((n for n in self.graph.nodes if n.complexity >= 10), key=lambda n: -n.complexity)[:10]
+            return {
+                "root": self.graph.root,
+                "stats": self.graph.stats(),
+                "cycles": self.graph.cycles[:25],
+                "chokepoints": bridge_symbols(self.graph, top=10),
+                "untested_hotspots": untested_hotspots(self.graph, top=10),
+                "most_complex": [
+                    {"id": n.id, "complexity": n.complexity, "lines": [n.start_line, n.end_line]} for n in complex_fns
+                ],
+            }
 
         if name == "search_symbols":
             q = str(arguments.get("query") or "").strip().lower()
@@ -329,10 +374,10 @@ class CodeAtlasMCPServer:
             return {"total_matches": len(hits), "symbols": hits[:limit]}
 
         if name == "get_callers":
-            return self._neighbors(str(arguments.get("symbol", "")), "in")
+            return self._neighbors(str(arguments.get("symbol", "")), "in", _limit(arguments, 50))
 
         if name == "get_callees":
-            return self._neighbors(str(arguments.get("symbol", "")), "out")
+            return self._neighbors(str(arguments.get("symbol", "")), "out", _limit(arguments, 50))
 
         if name == "trace_path":
             return shortest_path(
@@ -348,14 +393,14 @@ class CodeAtlasMCPServer:
             if git_ref:
                 git_ref = validate_git_ref(str(git_ref))
             max_depth = max(1, min(20, int(arguments.get("max_depth") or 8)))
-            return compute_impact(
+            return _bounded_impact(compute_impact(
                 self.graph,
                 changed_files=[str(file_arg)] if file_arg else None,
                 symbol_queries=[str(sym_arg)] if sym_arg else None,
                 git_ref=str(git_ref) if git_ref else None,
                 use_git=not bool(file_arg or sym_arg),
                 max_depth=max_depth,
-            )
+            ), _limit(arguments, 40), self.graph)
 
         if name == "find_cycles_and_dead_code":
             limit = max(1, min(100, int(arguments.get("limit") or 30)))

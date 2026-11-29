@@ -1514,6 +1514,12 @@
           </span>
           <h2>{selectedNode.name}</h2>
           <p class="file-loc">{selectedNode.file}:{selectedNode.start_line}-{selectedNode.end_line}</p>
+          {#if selectedNode.complexity}
+            <p class="meta-line">
+              Complexity <strong class:hot={selectedNode.complexity >= 10}>{selectedNode.complexity}</strong>
+              · called from {selectedNode.fan_in} · calls {selectedNode.fan_out}
+            </p>
+          {/if}
           {#if egoLayout && (egoLayout.hidden.callers || egoLayout.hidden.callees)}
             <p class="muted">Focus view shows the most connected neighbours; {egoLayout.hidden.callers} more callers and {egoLayout.hidden.callees} more callees are listed below.</p>
           {/if}
@@ -2401,5 +2407,17 @@
       line-height: 1;
       float: right;
     }
+  }
+
+  .meta-line {
+    margin: 0.2rem 0 0.4rem;
+    font-size: 0.78rem;
+    color: #94a3b8;
+  }
+  .meta-line strong {
+    color: #e2e8f0;
+  }
+  .meta-line strong.hot {
+    color: #fb923c;
   }
 </style>

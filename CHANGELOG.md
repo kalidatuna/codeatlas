@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.0 (2026-11-29)
+
+Features users ask for most in other code-graph tools, rebuilt the zero-dependency way:
+- **Test selection**: `codeatlas impact --format pytest` prints the pytest node IDs your change reaches (`pytest $(codeatlas impact --diff origin/main --format pytest)`); MCP `check_changes` and `blast_radius` include them.
+- **Chokepoints**: betweenness centrality (Brandes) in `scan` and MCP `get_overview`.
+- **Complexity**: McCabe cyclomatic complexity for Python functions, shown in the UI, `scan`, MCP and the risk score.
+- **Test gaps**: heavily used functions no test reaches.
+- **Parse cache**: unchanged files are not re-parsed on rescans (Django: 15 s → 2 s), so MCP auto-refresh and `serve` rescans are fast.
+- **`codeatlas setup`**: registers the MCP server for Claude Code (`.mcp.json`), Cursor and VS Code, merging with existing configs.
+- **Bounded MCP replies**: `blast_radius`, `get_callers`, `get_callees` cut long lists with exact totals and a `limit` argument (a Django hub: 1.7 MB → 27 KB).
+- **Exports**: DOT (Graphviz) and GraphML (Gephi, yEd, Cytoscape).
+
 ## 0.8.0 (2026-11-29)
 
 **Accuracy, measured** (new [`bench/`](bench/): recall against runtime calls from each project's test suite, precision against Jedi)
