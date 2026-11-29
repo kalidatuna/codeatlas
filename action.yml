@@ -50,7 +50,9 @@ runs:
 
     - name: Install CodeAtlas
       shell: bash
-      run: python -m pip install --upgrade "${{ inputs.package-spec }}"
+      env:
+        PACKAGE_SPEC: ${{ inputs.package-spec }}
+      run: python -m pip install --upgrade "$PACKAGE_SPEC"
 
     - name: Generate Architecture Diff & Blast Radius Report
       shell: bash
@@ -70,15 +72,22 @@ runs:
         fi
         echo "CODEATLAS_BASE_REF=$BASE_REF" >> "$GITHUB_ENV"
 
-        if codeatlas diff "$TARGET_PATH" --base "$BASE_REF" --with-impact --format markdown > codeatlas-report.md 2>/dev/null; then
-          cat codeatlas-report.md >> "$GITHUB_STEP_SUMMARY"
-        else
+        # Exit code 2 means "diff ran and found new rule violations": keep that report, it is
+        # exactly what the PR needs to see. Only fall back to a plain export on real errors (1).
+        set +e
+        codeatlas diff "$TARGET_PATH" --base="$BASE_REF" --with-impact --format markdown > codeatlas-report.md 2> codeatlas-diff.err
+        DIFF_RC=$?
+        set -e
+        if [ "$DIFF_RC" -ne 0 ] && [ "$DIFF_RC" -ne 2 ]; then
+          echo "::warning::codeatlas diff failed ($(head -c 300 codeatlas-diff.err)); posting a plain summary instead."
           codeatlas export "$TARGET_PATH" --format markdown -o codeatlas-report.md
-          cat codeatlas-report.md >> "$GITHUB_STEP_SUMMARY"
         fi
+        cat codeatlas-report.md >> "$GITHUB_STEP_SUMMARY"
 
     - name: Post or Update PR Comment
       if: inputs.comment-on-pr == 'true' && github.event_name == 'pull_request'
+      # Fork PRs get a read-only token; a failed comment must not fail the whole job.
+      continue-on-error: true
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
@@ -102,7 +111,7 @@ runs:
         BASELINE_ONLY: ${{ inputs.baseline-only }}
       run: |
         if [ "$BASELINE_ONLY" = "true" ] && [ -n "$CODEATLAS_BASE_REF" ]; then
-          codeatlas check "$TARGET_PATH" --baseline "$CODEATLAS_BASE_REF" --max-cycles "$MAX_CYCLES" --min-health "$MIN_HEALTH"
+          codeatlas check "$TARGET_PATH" --baseline="$CODEATLAS_BASE_REF" --max-cycles "$MAX_CYCLES" --min-health "$MIN_HEALTH"
         else
           codeatlas check "$TARGET_PATH" --max-cycles "$MAX_CYCLES" --min-health "$MIN_HEALTH"
         fi
