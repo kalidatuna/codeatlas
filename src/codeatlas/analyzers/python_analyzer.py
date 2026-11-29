@@ -64,8 +64,17 @@ def _is_test_file(rel_path: str) -> bool:
     )
 
 
-def _implicit_ref(name: str, decorators: list[ast.expr], in_test_file: bool) -> bool:
+# Module-level functions that frameworks and runtimes look up by name.
+_ENTRYPOINT_NAMES = frozenset({
+    "setup", "teardown", "main", "handler", "lambda_handler", "create_app", "application",
+    "pytest_configure", "pytest_addoption", "pytest_collection_modifyitems",
+})
+
+
+def _implicit_ref(name: str, decorators: list[ast.expr], in_test_file: bool, module_level: bool = False) -> bool:
     """Symbols invoked by the runtime/framework rather than by a visible call."""
+    if module_level and name in _ENTRYPOINT_NAMES:
+        return True  # discord.py `setup(bot)`, Sphinx `setup(app)`, AWS Lambda handlers, ...
     if name.startswith("__") and name.endswith("__"):
         return True  # dunder protocol methods (__init__, __eq__, __enter__, ...)
     if in_test_file and (name.startswith("test") or name.startswith("Test")):
@@ -97,6 +106,7 @@ def analyze_python(source: str, rel_path: str) -> ParsedFile:
     aliases: dict[str, str] = {}
     # Local binding -> module name for `import x`, `import a.b as m`, `from pkg import mod`.
     module_names: dict[str, str] = {}
+    class_bases: dict[str, list[str]] = {}
     call_funcs: set[int] = set()  # id() of ast nodes used as a call's callee (not references)
     class_stack: list[str] = []
     scope_names: list[str] = []
@@ -114,7 +124,7 @@ def analyze_python(source: str, rel_path: str) -> ParsedFile:
             # keep one symbol spanning both definitions instead of emitting duplicate IDs.
             existing.start_line = min(existing.start_line, lineno)
             existing.end_line = max(existing.end_line, end_lineno)
-            if kind != "class" and _implicit_ref(name, decorators, in_test_file):
+            if kind != "class" and _implicit_ref(name, decorators, in_test_file, parent is None and len(scope_names) == 1):
                 existing.ref_count = max(existing.ref_count, 1)
             return sym_id
         doc = ast.get_docstring(node) or ""  # type: ignore[arg-type]
@@ -128,7 +138,9 @@ def analyze_python(source: str, rel_path: str) -> ParsedFile:
             end_line=end_lineno,
             docstring=doc.splitlines()[0] if doc else "",
             parent=parent,
-            ref_count=1 if kind != "class" and _implicit_ref(name, decorators, in_test_file) else 0,
+            ref_count=1
+            if kind != "class" and _implicit_ref(name, decorators, in_test_file, parent is None and len(scope_names) == 1)
+            else 0,
         )
         symbols.append(sym)
         sym_by_id[sym_id] = sym
@@ -181,6 +193,13 @@ def analyze_python(source: str, rel_path: str) -> ParsedFile:
                         attr_calls.setdefault(caller, []).append(meth)
                 elif caller:
                     chain_calls.setdefault(caller, []).append(meth)
+        elif t is ast.Constant:
+            val = node.value  # type: ignore[attr-defined]
+            if isinstance(val, str) and 1 < len(val) <= 60 and val.isidentifier():
+                # getattr(self, "fire"), handlers["save"], dispatch tables, __all__ entries
+                refs.add(val)
+                self_refs.add(val)
+            continue
         elif t is ast.Name:
             if id(node) not in call_funcs and isinstance(node.ctx, ast.Load):  # type: ignore[attr-defined]
                 refs.add(node.id)  # type: ignore[attr-defined]
@@ -227,6 +246,8 @@ def analyze_python(source: str, rel_path: str) -> ParsedFile:
             for alias in node.names:  # type: ignore[attr-defined]
                 if alias.name == "*":
                     continue
+                # Importing a name uses it (or re-exports it from a package __init__).
+                refs.add(alias.name)
                 if not mod:
                     imports.append(alias.name)
                 if alias.asname:
@@ -240,7 +261,9 @@ def analyze_python(source: str, rel_path: str) -> ParsedFile:
         elif t is ast.ClassDef:
             name = node.name  # type: ignore[attr-defined]
             scope_names.append(name)
-            add_symbol(node, name, "class", class_stack[-1] if class_stack else None)
+            class_id = add_symbol(node, name, "class", class_stack[-1] if class_stack else None)
+            bases = [_call_name(b) for b in node.bases]  # type: ignore[attr-defined]
+            class_bases[class_id] = [b for b in bases if b]
             class_stack.append(name)
             stack.append((1, None))
         elif t is ast.FunctionDef or t is ast.AsyncFunctionDef:
@@ -282,4 +305,5 @@ def analyze_python(source: str, rel_path: str) -> ParsedFile:
         refs=refs,
         self_refs=self_refs,
         module_refs=module_refs,
+        class_bases=class_bases,
     )

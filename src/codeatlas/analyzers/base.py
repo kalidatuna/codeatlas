@@ -35,5 +35,7 @@ class ParsedFile:
     # Non-call references that keep a symbol alive: module-level calls, callbacks passed by
     # name (`Thread(target=worker)`), `self.handler` bound methods, `mod.func` references.
     refs: set[str] = field(default_factory=set)
+    # Class symbol ID -> base class names as written (`commands.Cog` -> "Cog").
+    class_bases: dict[str, list[str]] = field(default_factory=dict)
     self_refs: set[str] = field(default_factory=set)
     module_refs: set[tuple[str, str]] = field(default_factory=set)

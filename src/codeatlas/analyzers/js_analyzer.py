@@ -29,7 +29,7 @@ _ARROW_DECL_RE = re.compile(
     r"""(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::\s*[^=]+)?=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::\s*[^=]+)?=>\s*\{""",
 )
 _CLASS_DECL_RE = re.compile(
-    r"""(?:export\s+(?:default\s+)?)?class\s+([A-Za-z_$][\w$]*)(?:\s+(?:extends|implements)\s+[A-Za-z_$][\w$.<> ,]*)?\s*\{""",
+    r"""(?:export\s+(?:default\s+)?)?class\s+([A-Za-z_$][\w$]*)(?:\s+(?:extends|implements)\s+([A-Za-z_$][\w$.<> ,]*))?\s*\{""",
 )
 _METHOD_DECL_RE = re.compile(
     r"""(?:^|[\n;{}])\s*(?:(?:public|private|protected|static|async|override|readonly|get|set)\s+)*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::\s*[^\{]+)?\{""",
@@ -239,8 +239,15 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
         raw_spans.append((decl_start, open_brace, close_idx, name, kind))
         return close_idx
 
+    class_base_at: dict[int, list[str]] = {}
+    expr_starts: set[int] = set()
+
     # 1. Classes and direct class body methods/arrow properties
     for match in _CLASS_DECL_RE.finditer(clean):
+        if match.group(2):
+            class_base_at[match.start()] = [
+                b.strip().split("<", 1)[0].split(".")[-1] for b in match.group(2).split(",") if b.strip()
+            ]
         class_open = match.end() - 1
         class_close = add_span(match.group(1), "class", match.start(), class_open)
         class_body = clean[class_open + 1 : class_close]
@@ -271,6 +278,16 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
     for pattern in (_FUNC_DECL_RE, _ARROW_DECL_RE):
         for match in pattern.finditer(clean):
             add_span(match.group(1), "function", match.start(), match.end() - 1)
+            if match.group(0).lstrip().startswith("export"):
+                # Exported functions are the module's public API, including framework
+                # conventions such as Cloudflare/Next.js `export function onRequest()`.
+                expr_starts.add(match.start())
+            if pattern is _FUNC_DECL_RE:
+                # `return function render() {}`, `x = function f() {}`, `cb(function f() {})`:
+                # a function expression is used as a value right where it is defined.
+                before = clean[max(0, match.start() - 12) : match.start()].rstrip()
+                if before.endswith(("=", "(", ",", ":", "?", "[", "return", "default", "||", "&&")):
+                    expr_starts.add(match.start())
 
     # Sort by source position and compute hierarchical qualified IDs
     raw_spans.sort(key=lambda sp: sp[0])
@@ -282,6 +299,7 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
     attr_calls: dict[str, list[str]] = {}
     qualified_calls: dict[str, list[tuple[str, str]]] = {}
     module_calls: dict[str, list[tuple[str, str]]] = {}
+    class_bases: dict[str, list[str]] = {}
     seen_ids: set[str] = set()
 
     for idx, (decl_start, open_brace, close_idx, name, kind) in enumerate(raw_spans):
@@ -305,8 +323,11 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
                 start_line=_line_at(newlines, decl_start),
                 end_line=_line_at(newlines, close_idx),
                 parent=parent,
+                ref_count=1 if decl_start in expr_starts else 0,
             )
         )
+        if kind == "class" and decl_start in class_base_at:
+            class_bases[sym_id] = class_base_at[decl_start]
         if kind != "class":
             # Direct children only: their calls are attributed to them, not to this symbol.
             children: list[tuple[int, int]] = []
@@ -348,6 +369,13 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
         return i >= 0 and merged[i][0] < pos < merged[i][1]
 
     occurrences = Counter(_IDENT_RE.findall(clean))
+    # Dynamic dispatch by name: handlers["save"], emit("save"), actions: { save: "save" }
+    occurrences.update(re.findall(r"""["'`]([A-Za-z_$][\w$]{1,60})["'`]""", working))
+    if language == "svelte":
+        # Handlers used from markup (`onclick={save}`, `on:click={save}`, `{#each items}`) live
+        # outside <script>, which was blanked for parsing; count them as references.
+        markup = _SVELTE_SCRIPT_RE.sub(" ", source)
+        occurrences.update(re.findall(r"[A-Za-z_$][\w$]*", "".join(re.findall(r"\{[^{}]*\}", markup))))
     occurrences.subtract(Counter(sp[3] for sp in raw_spans))
     refs = {aliases.get(name, name) for name, cnt in occurrences.items() if cnt > 0 and name not in _KEYWORDS}
     module_refs = {
@@ -370,4 +398,5 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
         self_refs=set(_THIS_REF_RE.findall(clean))
         | {m.group(1) for m in _THIS_CALL_RE.finditer(clean) if not inside_body(m.start())},
         module_refs=module_refs,
+        class_bases=class_bases,
     )

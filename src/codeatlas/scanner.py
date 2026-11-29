@@ -388,12 +388,14 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
         by_name[node.name].append(node)
         if node.file not in file_meta:
             c_path = Path(node.file)
-            stem = c_path.parent.name if c_path.stem in {"__init__", "index"} else c_path.stem
+            base = c_path.name.split(".", 1)[0]  # "offline.svelte.ts" -> "offline"
+            stem = c_path.parent.name if base in {"__init__", "index"} else base
             parent_dir = c_path.parent.name
             file_meta[node.file] = (stem, parent_dir, set(c_path.with_suffix("").parts))
 
     edge_counts: Counter[tuple[str, str]] = Counter()
     resolve_cache: dict[tuple, SymbolNode | None] = {}
+    file_lang = {f.path: f.language for f in files}
 
     for rel_posix, parsed in parsed_files:
         import_paths = _build_import_paths(parsed.imports)
@@ -449,6 +451,17 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
                 add_edge(caller_id, resolve(callee_name, caller_node, bare_kinds))
 
         if not split:
+            # Structural analyzers only report which names occur beyond their declaration;
+            # keep same-language symbols with those names out of the dead-code list.
+            lang = file_lang.get(rel_posix)
+            alive = {
+                cand.id
+                for name in parsed.refs
+                for cand in by_name.get(name, ())
+                if cand.language == lang and cand.kind != "class"
+            }
+            for nid in alive:
+                node_map[nid].ref_count += 1
             continue
 
         # self.x() may hit an inherited method defined elsewhere; obj.x() on an untyped
@@ -500,6 +513,26 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
                 referenced.add(target.id)
         for nid in referenced:
             node_map[nid].ref_count += 1
+
+    # Classes that extend something outside the repo (discord.py Cog/View, Django View, unittest,
+    # React.Component, BaseHTTPRequestHandler...) get public methods called by that framework.
+    project_classes = {n.name for n in all_nodes if n.kind == "class"}
+    framework_classes: set[tuple[str, str]] = set()
+    for _rel, parsed in parsed_files:
+        for class_id, bases in parsed.class_bases.items():
+            if any(b not in project_classes and b != "object" for b in bases):
+                cls = node_map.get(class_id)
+                if cls:
+                    framework_classes.add((cls.file, cls.name))
+    if framework_classes:
+        for node in all_nodes:
+            if (
+                node.kind == "method"
+                and (node.file, node.parent) in framework_classes
+                and not node.name.startswith("_")
+                and node.ref_count == 0
+            ):
+                node.ref_count = 1
 
     edges: list[CallEdge] = []
     file_edge_counts: Counter[tuple[str, str]] = Counter()

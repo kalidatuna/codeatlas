@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 from ..models import SymbolNode
 from .base import ParsedFile
@@ -23,8 +24,15 @@ _SHARED_KEYWORDS = frozenset({
 # Keywords of one language are ordinary identifiers in another: `go()` or `select()` is a
 # valid Java/C method, and `main` is a real entry point everywhere.
 _LANG_KEYWORDS = {
-    "go": _SHARED_KEYWORDS | {"func", "go", "select", "chan", "defer", "package", "import", "fmt"},
-    "rust": _SHARED_KEYWORDS | {"fn", "impl", "trait", "pub", "match", "loop", "where", "use", "mod", "crate", "self"},
+    "go": frozenset({
+        "if", "else", "for", "switch", "case", "return", "func", "go", "select", "chan", "defer",
+        "package", "import", "range", "type", "struct", "interface", "map", "var", "const", "fmt",
+    }),
+    "rust": frozenset({
+        "if", "else", "for", "while", "loop", "match", "return", "fn", "impl", "trait", "pub", "where",
+        "use", "mod", "crate", "self", "Self", "super", "struct", "enum", "const", "static", "let", "mut",
+        "as", "in", "unsafe", "async", "await", "move", "type", "dyn", "ref",
+    }),
     "java": _SHARED_KEYWORDS | {"private", "protected", "public", "synchronized", "package", "import"},
     "c": _SHARED_KEYWORDS | {"printf"},
     "cpp": _SHARED_KEYWORDS | {"private", "protected", "public", "virtual", "override", "printf", "std"},
@@ -57,6 +65,16 @@ _JAVA_IMPORT_RE = re.compile(r"""(?:^|\n)\s*import\s+(?:static\s+)?([A-Za-z_][\w
 _CPP_INCLUDE_RE = re.compile(r"""#\s*include\s*[<"]([^>"]+)[>"]""")
 
 _CALL_RE = re.compile(r"""(?<![.\w:])([A-Za-z_]\w*)\s*\(""")
+_IDENT_RE = re.compile(r"""[A-Za-z_]\w*""")
+_ANNOTATION_BEFORE_RE = re.compile(r"""@[A-Za-z_][\w.]*(?:\([^)]*\))?\s*$""")
+# Called by the runtime, the OS or an interface contract rather than by visible code.
+_IMPLICIT_NAMES = {
+    "go": {"main", "init", "ServeHTTP", "String", "Error", "Less", "Len", "Swap"},
+    "rust": {"main"},
+    "java": {"main", "run", "call", "toString", "equals", "hashCode", "compareTo", "close"},
+    "c": {"main"},
+    "cpp": {"main"},
+}
 _MEMBER_CALL_RE = re.compile(r"""(?:\.|->|::)([A-Za-z_]\w*)\s*\(""")
 
 
@@ -83,6 +101,23 @@ def _inside_any_span(pos: int, spans: list[tuple[int, int]]) -> bool:
     return any(ob < pos < cb for ob, cb in spans)
 
 
+def _has_attribute_above(code: str, pos: int) -> bool:
+    """Rust `#[test]`, `#[tokio::main]`, `#[tool(...)]`, `#[get("/")]` on the lines above a fn."""
+    line_start = code.rfind("\n", 0, pos)
+    above = code[max(0, line_start - 800) : max(0, line_start)].split("\n")[-6:]
+    for line in reversed(above):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("///") or stripped.startswith("//"):
+            continue
+        if stripped.startswith("#[") or stripped.endswith(")]") or stripped.endswith("]"):
+            return True
+        break
+    return False
+
+
+_STRING_IDENT_RE = re.compile(r"""["']([A-Za-z_]\w{1,60})["']""")
+
+
 def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
     """Analyze Go, Rust, Java, or C/C++ source code into symbols and call sites."""
     keywords = _LANG_KEYWORDS.get(language, _C_FAMILY_KEYWORDS)
@@ -103,12 +138,22 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
     raw_calls: dict[str, list[str]] = {}
     seen_ids: set[str] = set()
 
+    implicit_names = _IMPLICIT_NAMES.get(language, set())
+
+    def annotated(decl_start: int) -> bool:
+        """Java/C# style `@GetMapping(...)` / `@Override` / `@Test` right before a method."""
+        line_start = clean.rfind("\n", 0, decl_start)
+        prefix = clean[max(0, line_start - 300) : max(0, line_start)].rstrip()
+        same_line = clean[line_start + 1 : decl_start]
+        return bool(_ANNOTATION_BEFORE_RE.search(prefix)) or "@" in same_line
+
     def register(
         name: str,
         kind: str,
         decl_start: int,
         open_brace: int,
         parent: str | None = None,
+        implicit: bool = False,
     ) -> int:
         close_idx = _find_matching_brace(clean, open_brace)
         qname = f"{parent}.{name}" if parent else name
@@ -127,6 +172,7 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
                 start_line=_line_at(newlines, decl_start),
                 end_line=_line_at(newlines, close_idx),
                 parent=parent,
+                ref_count=1 if kind != "class" and (implicit or name in implicit_names) else 0,
             )
         )
         if kind != "class":
@@ -141,12 +187,16 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
 
     elif language == "rust":
         impl_spans: list[tuple[int, int, str]] = []
+        trait_impl_spans: list[tuple[int, int]] = []
         for m in _RUST_STRUCT_IMPL_RE.finditer(clean):
             cname = m.group(1)
             open_b = m.end() - 1
             close_b = _find_matching_brace(clean, open_b)
             register(cname, "class", m.start(1), open_b)
             impl_spans.append((open_b, close_b, cname))
+            if re.search(r"\bimpl\b[^{]*\bfor\b", m.group(0)):
+                # `impl Trait for Type`: methods are invoked through the trait (framework hooks).
+                trait_impl_spans.append((open_b, close_b))
 
         fn_spans: list[tuple[int, int]] = []
         for m in _RUST_FN_RE.finditer(clean):
@@ -162,6 +212,7 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
                 pos,
                 open_b,
                 parent=parent,
+                implicit=_inside_any_span(pos, trait_impl_spans) or _has_attribute_above(clean, pos),
             )
             fn_spans.append((open_b, close_b))
 
@@ -202,8 +253,16 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
                 pos,
                 open_b,
                 parent=parent,
+                implicit=language == "java" and annotated(m.start(1)),
             )
             fn_spans.append((open_b, close_b))
 
     symbols.sort(key=lambda s: s.start_line)
-    return ParsedFile(symbols=symbols, raw_calls=raw_calls, imports=imports)
+    # Names used anywhere beyond their own declaration (handlers passed to routers such as
+    # `post(auth::register)`, function pointers, callbacks) keep symbols out of dead code.
+    occurrences = Counter(_IDENT_RE.findall(clean))
+    # Names referenced from strings: serde `default = "default_scopes"`, reflection, registries.
+    occurrences.update(_STRING_IDENT_RE.findall(source))
+    occurrences.subtract(Counter(sym.name for sym in symbols))
+    refs = {name for name, cnt in occurrences.items() if cnt > 0 and name not in keywords}
+    return ParsedFile(symbols=symbols, raw_calls=raw_calls, imports=imports, refs=refs)
