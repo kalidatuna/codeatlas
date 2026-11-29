@@ -13,15 +13,23 @@ from .js_analyzer import (
     _strip_comments_and_strings,
 )
 
-_C_FAMILY_KEYWORDS = frozenset({
+# Words that look like `name(...)` or `name(...) {` but are never user functions.
+_SHARED_KEYWORDS = frozenset({
     "if", "else", "for", "while", "do", "switch", "case", "catch", "finally",
     "try", "return", "throw", "sizeof", "alignof", "typeof", "new", "delete",
-    "class", "struct", "enum", "union", "interface", "impl", "trait", "fn",
-    "func", "pub", "private", "protected", "public", "static", "const",
-    "virtual", "override", "synchronized", "match", "loop", "where", "defer",
-    "go", "select", "chan", "package", "import", "use", "mod", "crate",
-    "super", "self", "this", "main", "printf", "println", "fmt", "std",
+    "class", "struct", "enum", "union", "interface", "static", "const",
+    "super", "this",
 })
+# Keywords of one language are ordinary identifiers in another: `go()` or `select()` is a
+# valid Java/C method, and `main` is a real entry point everywhere.
+_LANG_KEYWORDS = {
+    "go": _SHARED_KEYWORDS | {"func", "go", "select", "chan", "defer", "package", "import", "fmt"},
+    "rust": _SHARED_KEYWORDS | {"fn", "impl", "trait", "pub", "match", "loop", "where", "use", "mod", "crate", "self"},
+    "java": _SHARED_KEYWORDS | {"private", "protected", "public", "synchronized", "package", "import"},
+    "c": _SHARED_KEYWORDS | {"printf"},
+    "cpp": _SHARED_KEYWORDS | {"private", "protected", "public", "virtual", "override", "printf", "std"},
+}
+_C_FAMILY_KEYWORDS = frozenset().union(*_LANG_KEYWORDS.values())  # kept for backwards compatibility
 
 # Go: func (r *Recv) Name(args) [ret] {  OR  func Name(args) [ret] {
 _GO_FUNC_RE = re.compile(
@@ -52,17 +60,9 @@ _CALL_RE = re.compile(r"""(?<![.\w:])([A-Za-z_]\w*)\s*\(""")
 _MEMBER_CALL_RE = re.compile(r"""(?:\.|->|::)([A-Za-z_]\w*)\s*\(""")
 
 
-def _extract_calls(body: str) -> list[str]:
-    calls = [
-        m.group(1)
-        for m in _CALL_RE.finditer(body)
-        if m.group(1) not in _C_FAMILY_KEYWORDS
-    ]
-    calls.extend(
-        m.group(1)
-        for m in _MEMBER_CALL_RE.finditer(body)
-        if m.group(1) not in _C_FAMILY_KEYWORDS
-    )
+def _extract_calls(body: str, keywords: frozenset[str] = _C_FAMILY_KEYWORDS) -> list[str]:
+    calls = [m.group(1) for m in _CALL_RE.finditer(body) if m.group(1) not in keywords]
+    calls.extend(m.group(1) for m in _MEMBER_CALL_RE.finditer(body) if m.group(1) not in keywords)
     return calls
 
 
@@ -85,6 +85,7 @@ def _inside_any_span(pos: int, spans: list[tuple[int, int]]) -> bool:
 
 def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
     """Analyze Go, Rust, Java, or C/C++ source code into symbols and call sites."""
+    keywords = _LANG_KEYWORDS.get(language, _C_FAMILY_KEYWORDS)
     imports: list[str] = []
     if language == "go":
         imports.extend(_GO_IMPORT_RE.findall(source))
@@ -129,7 +130,7 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
             )
         )
         if kind != "class":
-            raw_calls[sym_id] = _extract_calls(clean[open_brace + 1 : close_idx])
+            raw_calls[sym_id] = _extract_calls(clean[open_brace + 1 : close_idx], keywords)
         return close_idx
 
     if language == "go":
@@ -169,7 +170,7 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
         class_spans: list[tuple[int, int, str]] = []
         for m in _CLASS_STRUCT_RE.finditer(clean):
             cname = m.group(1)
-            if cname in _C_FAMILY_KEYWORDS:
+            if cname in keywords:
                 continue
             open_b = m.end() - 1
             close_b = register(cname, "class", m.start(1), open_b)
@@ -191,7 +192,7 @@ def analyze_c_family(source: str, rel_path: str, language: str) -> ParsedFile:
             else:
                 parent = _innermost_parent(pos, class_spans)
 
-            if fname in _C_FAMILY_KEYWORDS:
+            if fname in keywords:
                 continue
 
             open_b = m.end() - 1

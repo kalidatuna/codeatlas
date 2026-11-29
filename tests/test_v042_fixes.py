@@ -363,3 +363,21 @@ def test_untyped_member_calls_ignore_package_wide_and_generic_matches(tmp_path: 
     edges = _edges(scan_directory(repo))
     assert ("test_app.py::test_it", "flask/ctx.py::G.get") not in edges
     assert ("test_app.py::test_it", "flask/helpers.py::make_response") in edges
+
+
+@pytest.mark.parametrize(
+    ("fname", "code", "expected"),
+    [
+        ("A.java", "public class A {\n  public static void main(String[] args) { go(); }\n  static void go() {}\n}\n",
+         {"A.java::A.main", "A.java::A.go"}),
+        ("x.c", "int helper() { return 1; }\nint main() { return helper(); }\n", {"x.c::helper", "x.c::main"}),
+    ],
+)
+def test_c_family_keeps_main_and_other_languages_keywords(tmp_path: Path, fname: str, code: str, expected: set) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / fname).write_text(code, encoding="utf-8")
+    graph = scan_directory(repo)
+    assert expected <= {n.id for n in graph.nodes}
+    caller = next(i for i in expected if i.endswith("main"))
+    assert any(e.source == caller for e in graph.edges)
