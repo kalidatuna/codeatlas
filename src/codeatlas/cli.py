@@ -231,8 +231,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--fail-on-health-drop", action="store_true", help="Exit 2 if health score decreased")
 
     p_setup = sub.add_parser("setup", help="Register the CodeAtlas MCP server with Claude Code, Cursor or VS Code in this project.")
-    p_setup.add_argument("clients", nargs="*", choices=["claude", "cursor", "vscode", "all"], default=["all"],
-                         help="Which agents to configure (default: all)")
+    # No `choices=` here: argparse before 3.14 rejects nargs="*" positionals with choices.
+    p_setup.add_argument("clients", nargs="*", metavar="CLIENT",
+                         help="claude, cursor, vscode or all (default: all)")
     p_setup.add_argument("--path", default=".", help="Project root (default: .)")
     p_setup.add_argument("--dry-run", action="store_true", help="Show what would be written")
 
@@ -291,7 +292,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "setup":
         from .setup_clients import CLIENTS, apply
 
-        chosen = list(CLIENTS) if "all" in args.clients else list(dict.fromkeys(args.clients))
+        requested = args.clients or ["all"]
+        unknown = [c for c in requested if c not in {*CLIENTS, "all"}]
+        if unknown:
+            print(f"Error: unknown client(s) {', '.join(unknown)}; choose from claude, cursor, vscode, all", file=sys.stderr)
+            return 2
+        chosen = list(CLIENTS) if "all" in requested else list(dict.fromkeys(requested))
         try:
             for line in apply(Path(args.path), chosen, dry_run=args.dry_run):
                 print(line)

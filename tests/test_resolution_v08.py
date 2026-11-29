@@ -153,6 +153,7 @@ def test_setup_writes_and_merges_agent_configs(tmp_path: Path) -> None:
     assert main(["setup", "claude", "--path", str(tmp_path)]) == 0  # idempotent
     (tmp_path / ".cursor/mcp.json").write_text("{broken", encoding="utf-8")
     assert main(["setup", "cursor", "--path", str(tmp_path)]) == 1
+    assert main(["setup", "emacs", "--path", str(tmp_path)]) == 2
 
 
 def test_complexity_bridges_test_gaps_and_pytest_ids(tmp_path: Path) -> None:
