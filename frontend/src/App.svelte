@@ -38,6 +38,9 @@
   const STATIC_MODE = typeof document !== 'undefined' &&
     Boolean(document.querySelector('meta[name="codeatlas-static"]'));
   let siteMeta = $state({});
+  // Presentation mode (`?present`): full-screen graph with a floating detail card, for demos,
+  // screen recordings and vertical videos.
+  const PRESENT = typeof location !== 'undefined' && new URLSearchParams(location.search).has('present');
   let embeddedSources = null;
 
   const LANG_COLORS = {
@@ -863,7 +866,7 @@
 
 <svelte:window onpointermove={onPointerMove} onpointerup={onPointerUp} />
 
-<div class="shell">
+<div class="shell" class:present={PRESENT}>
   <header class="topbar">
     <div class="brand">
       <span class="logo">◈</span>
@@ -1303,6 +1306,12 @@
             >
               Explore folder files →
             </button>
+          {/if}
+          {#if impactData?.risk && impactSeedSet.has(selectedNode.id)}
+            <div class="risk risk-{impactData.risk.level.toLowerCase()}">
+              <strong>Risk: {impactData.risk.level}</strong> · {impactData.summary.impacted_symbol_count} callers ·
+              {impactData.summary.entrypoint_count} entrypoints · {impactData.summary.test_count} tests
+            </div>
           {/if}
           {#if viewMode !== 'folders'}
             <button
@@ -1874,4 +1883,47 @@
   .risk-medium { border-left-color: #eab308; }
   .risk-high { border-left-color: #f97316; }
   .risk-critical { border-left-color: #ef4444; }
+
+  /* Presentation mode */
+  .present .sidebar,
+  .present .controls {
+    display: none;
+  }
+  .present .workspace {
+    display: block;
+    position: relative;
+    height: 100%;
+  }
+  .present .canvas-wrap {
+    position: absolute;
+    inset: 0;
+    height: auto;
+    min-height: 0;
+  }
+  .present .inspector {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    max-height: 42%;
+    max-width: 560px;
+    margin: 0 auto;
+    border: 1px solid #1e3a5f;
+    border-radius: 14px;
+    background: rgba(11, 17, 32, 0.94);
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+  }
+  .present .inspector:has(.empty-insp),
+  .present .path-box,
+  .present .code-box {
+    display: none;
+  }
+  .present .node-label {
+    font-size: 13px;
+  }
+  .present .shell,
+  .shell.present {
+    height: 100vh;
+    overflow: hidden;
+  }
 </style>

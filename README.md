@@ -22,6 +22,19 @@ claude mcp add codeatlas -- uvx codeatlas-viz mcp      # give Claude Code the ma
 
 ---
 
+## Real-world results
+
+I built CodeAtlas for my own projects and test every release on them. Numbers below are from `codeatlas scan` on a 2-core ARM cloud VM (November 2026); every "unreferenced" function was checked by hand with grep.
+
+| Project | Stack | Files / lines | Scan | Found |
+|---|---|---|---|---|
+| **Mezar Café**, a multiplayer browser game site with 220+ registered players | Python (aiohttp) + plain JS | 457 / 146,299 | 4.0 s | 3 functions nothing calls, 5 call cycles (one is the intentional move → land → draw-card loop of the board game) |
+| **MezarBot**, a Discord bot (music, moderation, private voice rooms) | Python, discord.py | 48 / 19,133 | 0.3 s | 7 unused helpers (UI formatters, DB helpers), 5 cycles in the music player state machine |
+| **Twinely**, a shared calendar app | Rust (axum) + SvelteKit + TS | 172 / 16,427 | 0.3 s | 0 unreferenced, 1 cycle, health 92/100 |
+| **pallets/flask** ([live demo](https://kutyfuty.github.io/codeatlas/demo/flask/)) | Python | 83 / 18,472 | 0.2 s | top hubs `Flask`, `render_template`, `url_for`; 2 cycles |
+
+Framework awareness is what makes these numbers useful: discord.py cogs, axum handlers passed to routers, `impl Trait for` blocks, Svelte `onclick={save}`, Cloudflare `onRequest`, `getattr(self, "fire")` and pytest tests are recognised, so on the same projects version 0.4.1 reported **1,220 / 362 / 222** "dead" functions, almost all false alarms.
+
 ## Why CodeAtlas
 
 Coding agents write a lot of code quickly. They also quietly add import cycles, call the database from the UI layer, and change functions without knowing who calls them. CodeAtlas gives you three things in one small tool:
@@ -41,8 +54,9 @@ pip install codeatlas-viz        # or: uvx codeatlas-viz <command>, pipx install
 
 codeatlas scan .                 # terminal summary: hubs, cycles, health score
 codeatlas serve .                # interactive UI at http://127.0.0.1:4173
-codeatlas impact .               # blast radius of your uncommitted changes
-codeatlas check . --baseline origin/main --max-cycles 0   # CI gate: fail on new cycles only
+codeatlas impact .               # blast radius + risk level of your uncommitted changes
+codeatlas init                   # write .codeatlas.toml: today's baseline + suggested layer rules
+codeatlas check . --baseline origin/main   # CI gate: fail only on NEW cycles / rule violations
 ```
 
 Languages: Python (full `ast`), JavaScript, TypeScript and Svelte (structural parser, optional Tree-sitter), Go, Rust, Java, C and C++ (structural parser, optional Tree-sitter: `pip install "codeatlas-viz[treesitter]"`).
@@ -74,8 +88,8 @@ or install it as a plugin, which also adds a `/codeatlas:check` skill:
 
 | Tool | What it answers |
 |---|---|
-| `check_changes` | Did my edits add a cycle, break a boundary rule or lower the health score? What do they affect? |
-| `blast_radius` | Who calls this file/symbol (transitively), which entrypoints and tests reach it? |
+| `check_changes` | Did my edits add a cycle, break a boundary rule or lower the health score? What do they affect, and how risky is it? |
+| `blast_radius` | Who calls this file/symbol (transitively), which entrypoints and tests reach it, and a LOW→CRITICAL risk level with reasons |
 | `get_symbol` | Source + direct callers + callees of a symbol in one call |
 | `get_callers` / `get_callees` | Direct neighbours in the call graph |
 | `trace_path` | Shortest call chain from A to B |
@@ -87,7 +101,7 @@ or install it as a plugin, which also adds a `/codeatlas:check` skill:
 
 ## Architecture rules in CI
 
-Put rules in `.codeatlas.toml`:
+Start with `codeatlas init`: it writes a `.codeatlas.toml` with today's numbers as the baseline and suggests boundary rules from your folder layout (UI → database, domain → infrastructure, handlers → repositories, shared helpers → app code). Or write rules yourself:
 
 ```toml
 [check]
@@ -122,7 +136,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: kutyfuty/codeatlas@v0.5.0
+      - uses: kutyfuty/codeatlas@v0.6.0
         with:
           baseline-only: "true"
           comment-on-pr: "true"
@@ -130,7 +144,13 @@ jobs:
 
 ## Share your architecture map
 
+![CodeAtlas X-ray card for Flask](https://raw.githubusercontent.com/kutyfuty/codeatlas/main/docs/card-flask.png)
+
 ```bash
+# "Architecture X-ray" image for a tweet/LinkedIn post (1200x630) or a TikTok/Reels/Shorts story (1080x1920):
+codeatlas export . --format card -o xray.svg
+codeatlas export . --format story -o xray-story.svg
+
 # Static interactive site (GitHub Pages, Netlify, any host). Code previews link to GitHub:
 codeatlas export . --format site -o site/ --source-url https://github.com/you/repo/blob/main
 
@@ -146,6 +166,10 @@ codeatlas export . --format json -o graph.json
 
 Exports never contain your local absolute paths. The site only includes source code if you pass `--embed-source`.
 
+## Media kit
+
+Screen recordings (vertical 1080×1920 and 16:9), screenshots, X-ray cards, logo text and a ready video script live in [`docs/media/`](docs/media/). Use them freely to write about or make videos of CodeAtlas.
+
 ## How it compares
 
 There are excellent code-graph tools; pick the one that fits your workload. Facts below are from each project's own documentation as of November 2026.
@@ -154,7 +178,9 @@ There are excellent code-graph tools; pick the one that fits your workload. Fact
 |---|---|---|---|---|---|
 | Install footprint | stdlib only, no index | Tree-sitter + SQLite index | Node + native builds + graph DB | Python + language servers | Python-only / JS-only |
 | License | MIT | MIT | PolyForm Noncommercial | see repo (license changed in v2) | BSD / MIT |
-| Configurable layer rules + baseline gate | ✅ | coupling warnings | — | — | ✅ (imports only, one language) |
+| Configurable layer rules + baseline gate | ✅ (+ `init` suggestions) | coupling warnings | — | — | ✅ (imports only, one language) |
+| Change risk level with reasons | ✅ | ✅ risk score | confidence scores | — | — |
+| Framework-aware dead code | ✅ discord.py, axum, Svelte, pytest, Cloudflare… | partial | — | — | — |
 | Agent self-check of its edits | ✅ `check_changes` | ✅ impact radius | ✅ change detection | — | — |
 | Interactive UI / static site export | ✅ / ✅ | D3 viz | web explorer | — | graphs via Graphviz |
 | Precision | heuristic, name/type/import based | Tree-sitter AST | Tree-sitter AST | compiler-grade (LSP) | exact imports |

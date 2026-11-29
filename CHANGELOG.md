@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.0 (2026-11-29)
+
+**New**
+- Change risk level (LOW / MEDIUM / HIGH / CRITICAL) with plain-language reasons in `impact`, PR comments, MCP `check_changes`/`blast_radius` and the UI.
+- `codeatlas init`: writes `.codeatlas.toml` with today's baseline and boundary rules suggested from your folder layout.
+- `codeatlas export --format card` (1200×630) and `--format story` (1080×1920): shareable "architecture X-ray" images.
+- Presentation mode (`?present`): full-screen graph with a floating detail card for demos and screen recordings.
+- Media kit in `docs/media/` (vertical and 16:9 screen recordings, screenshots, cards, video script).
+
+**Accuracy: framework-aware dead code**
+- Public methods of classes extending external frameworks (discord.py, Django, unittest, React, BaseHTTPRequestHandler), module-level `setup`/`main`/`handler`, imports and package re-exports, names used as strings (`getattr`, serde defaults, handler maps).
+- Rust: `impl Trait for` methods, `#[...]`-attributed functions, handlers passed by path (`post(auth::register)`); Java annotations; C/C++/Go/Java entrypoints.
+- JS/TS/Svelte: exports, function expressions, markup handlers (`onclick={save}`), calls inside template literals (`${badge(x)}`).
+- Self-declared generated files (`@generated`, `DO NOT EDIT`) are skipped.
+- On four real projects the unreferenced list went from hundreds of false alarms to a handful of genuinely unused functions.
+
 ## 0.5.0 (2026-11-29)
 
 **New**

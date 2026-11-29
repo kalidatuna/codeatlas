@@ -143,7 +143,12 @@ def card_data(graph: CodeGraph, title: str | None = None) -> dict[str, Any]:
         "unreferenced": st["unreferenced_count"],
         "health": st["health_score"],
         "languages": sorted(st["languages"].items(), key=lambda kv: -kv[1])[:4],
-        "hubs": [h for h in st["hotspots"] if h["fan_in"] > 0][:3],
+        # "Most called" means fan-in: a test calling 50 helpers is not a hub.
+        "hubs": [
+            {"name": n.name, "file": n.file, "fan_in": n.fan_in, "fan_out": n.fan_out}
+            for n in sorted(callables, key=lambda n: n.fan_in, reverse=True)[:3]
+            if n.fan_in > 0
+        ],
     }
 
 
@@ -161,7 +166,7 @@ def render_card(graph: CodeGraph, title: str | None = None, vertical: bool = Fal
         (f"{d['cycles']}", "circular deps"),
         (f"{d['unreferenced']}", "unreferenced"),
     ]
-    langs = " · ".join(f"{k} {v}" for k, v in d["languages"])
+    langs = " · ".join(f"{k} {v}" for k, v in d["languages"][:3])
     max_in = max([hub["fan_in"] for hub in d["hubs"]] + [1])
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
