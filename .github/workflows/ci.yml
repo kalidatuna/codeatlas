@@ -8,10 +8,13 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: test (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.12"]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.12", "3.14"]
 
     steps:
       - uses: actions/checkout@v4
@@ -22,11 +25,13 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Set up Node.js
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
       - name: Build Svelte frontend
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         working-directory: frontend
         run: |
           npm ci
