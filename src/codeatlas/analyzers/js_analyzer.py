@@ -83,7 +83,9 @@ def _blank_template_text(tpl: str) -> str:
                     depth -= 1
                 j += 1
             expr = tpl[i + 2 : j - 1]
-            out.append("  " + _strip_comments_and_strings(expr) + " ")
+            # Blank strings/comments inside the expression without recursing into the full
+            # stripper (calls in templates nested inside `${}` are rare and not worth a cycle).
+            out.append("  " + _STRIP_RE.sub(lambda m: _blank(m.group(0)), expr) + " ")
             i = j
         else:
             ch = tpl[i]
