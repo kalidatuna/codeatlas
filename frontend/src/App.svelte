@@ -225,13 +225,19 @@
     };
   }
 
+  // Only the most connected nodes are drawn by default (see visibleNodes), so they get a
+  // compact central grid; the long tail is parked on rings around it and only appears when
+  // searched for or highlighted. Laying all nodes on one big grid pushed the top hubs far
+  // off-screen on large repos.
+  const LAYOUT_CORE = 250;
+
   function layoutNodes(nodes, edges) {
     const pos = {};
-    const count = Math.max(nodes.length, 1);
-    const cols = Math.ceil(Math.sqrt(count));
     const spacing = 165;
+    const core = nodes.slice(0, LAYOUT_CORE);
+    const cols = Math.ceil(Math.sqrt(Math.max(core.length, 1)));
 
-    nodes.forEach((n, idx) => {
+    core.forEach((n, idx) => {
       const col = idx % cols;
       const row = Math.floor(idx / cols);
       pos[n.id] = {
@@ -240,7 +246,22 @@
       };
     });
 
-    const simNodes = nodes.slice(0, 220);
+    const tail = nodes.slice(LAYOUT_CORE);
+    let ringRadius = (cols / 2 + 2) * spacing;
+    let placed = 0;
+    while (placed < tail.length) {
+      const perRing = Math.max(12, Math.floor((2 * Math.PI * ringRadius) / spacing));
+      for (let k = 0; k < perRing && placed < tail.length; k++, placed++) {
+        const angle = (2 * Math.PI * k) / perRing;
+        pos[tail[placed].id] = {
+          x: 480 + Math.cos(angle) * ringRadius,
+          y: 320 + Math.sin(angle) * ringRadius,
+        };
+      }
+      ringRadius += spacing;
+    }
+
+    const simNodes = core.slice(0, 220);
     const simIds = new Set(simNodes.map((n) => n.id));
     const simEdges = edges.filter((e) => simIds.has(e.source) && simIds.has(e.target));
     const maxIters = simNodes.length > 140 ? 28 : 42;
@@ -341,7 +362,7 @@
     }
 
     positions = pos;
-    requestAnimationFrame(() => fitToView(nodes.slice(0, 250), pos));
+    requestAnimationFrame(() => fitToView(core, pos));
   }
 
   async function selectNode(node) {
@@ -483,7 +504,7 @@
   let deadSymbols = $derived.by(() => {
     if (!graph) return [];
     return graph.nodes.filter(
-      (n) => n.kind !== 'class' && n.fan_in === 0 && (langFilter === 'all' || n.language === langFilter)
+      (n) => n.kind !== 'class' && n.fan_in === 0 && !n.ref_count && (langFilter === 'all' || n.language === langFilter)
     );
   });
 
@@ -558,6 +579,19 @@
   });
 
   let cycleNodeSet = $derived(new Set(highlightedCycle || []));
+
+  // Searching can surface nodes parked outside the core grid: bring the matches into view.
+  $effect(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return;
+    const timer = setTimeout(() => {
+      const hits = visibleNodes.filter(
+        (n) => n.name.toLowerCase().includes(q) || n.file.toLowerCase().includes(q)
+      );
+      fitToView(hits.length ? hits : visibleNodes);
+    }, 250);
+    return () => clearTimeout(timer);
+  });
 
   function resetView() {
     search = '';
