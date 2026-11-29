@@ -1,6 +1,6 @@
 {
   "name": "codeatlas",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Call graph, blast radius and architecture guardrails for your codebase (zero-dependency MCP server).",
   "author": { "name": "kutyfuty" },
   "homepage": "https://kutyfuty.github.io/codeatlas/",

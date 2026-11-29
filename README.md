@@ -179,7 +179,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: kutyfuty/codeatlas@v0.7.0
+      - uses: kutyfuty/codeatlas@v0.7.1
         with:
           baseline-only: "true"
           comment-on-pr: "true"

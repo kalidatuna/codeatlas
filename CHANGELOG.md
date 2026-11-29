@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1 (2026-11-29)
+
+- New: `--ignore PATTERN` (repeatable) on `scan`, `serve`, `export`, `impact`, `check`, `diff` and `mcp`, plus `[scan] ignore = [...]` in `.codeatlas.toml`. Patterns also apply to git baselines and to rescans in `serve` and `mcp`. Thanks @tondad80-dev for the first community contribution (#13)!
+
 ## 0.7.0 (2026-11-29)
 
 **Usability on large codebases** (measured on Django: 3,004 files, 44k symbols, 58k edges)
