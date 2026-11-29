@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.2 (2026-11-29)
+
+Thanks to @tondad80-dev for both changes (#14, #15).
+- `codeatlas init` now respects `[scan].ignore` and `--ignore`, and writes the effective patterns into the generated `.codeatlas.toml`, so the baseline and later `check` runs count the same files. `init --force` can replace an invalid config.
+- Python 3.10 config fallback: strings follow TOML 1.0 escape rules; unsupported escapes, control characters and invalid Unicode scalars are reported as config errors instead of being accepted silently.
+
 ## 0.9.1 (2026-11-29)
 
 - Resizable side panels: drag the edge between a panel and the graph; double-click it to reset. Widths are remembered in your browser.
