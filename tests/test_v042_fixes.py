@@ -292,6 +292,8 @@ def test_export_site_is_static_and_hides_local_path(tmp_path: Path) -> None:
     assert 'name="codeatlas-static"' in html and './assets/' in html
     data = _json.loads((out / "graph.json").read_text(encoding="utf-8"))
     assert data["root"] == "demo" and str(tmp_path) not in (out / "graph.json").read_text(encoding="utf-8")
+    assert data["format"] == "compact"
+    assert all(isinstance(e, list) and len(e) == 3 for e in data["edges"])
     assert data["site"]["source_url"] == "https://github.com/o/r/blob/main"
     assert not (out / "sources.json").exists()
 
@@ -466,3 +468,30 @@ def test_js_calls_inside_template_literals_are_edges(tmp_path: Path) -> None:
     graph = scan_directory(repo)
     assert ("page.js::card", "page.js::badge") in _edges(graph)
     assert graph.nodes[0].end_line == 1 and next(n for n in graph.nodes if n.name == "card").end_line == 4
+
+
+def test_site_export_refuses_foreign_non_empty_folder(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    precious = tmp_path / "project"
+    (precious / "assets").mkdir(parents=True)
+    (precious / "assets" / "logo.png").write_bytes(b"png")
+    assert main(["export", str(repo), "--format", "site", "-o", str(precious)]) == 1
+    assert (precious / "assets" / "logo.png").read_bytes() == b"png"
+    out = tmp_path / "site"
+    assert main(["export", str(repo), "--format", "site", "-o", str(out)]) == 0
+    assert main(["export", str(repo), "--format", "site", "-o", str(out)]) == 0  # re-export is fine
+
+
+def test_mcp_initialize_does_not_scan(tmp_path: Path, monkeypatch) -> None:
+    import codeatlas.mcp_server as mcp
+
+    repo = _git_repo(tmp_path)
+    calls = []
+    real = mcp.scan_directory
+    monkeypatch.setattr(mcp, "scan_directory", lambda root: calls.append(root) or real(root))
+    server = mcp.CodeAtlasMCPServer(repo)
+    server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert calls == []
+    server.call_tool("get_overview", {})
+    assert len(calls) == 1

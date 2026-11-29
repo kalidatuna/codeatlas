@@ -32,6 +32,7 @@ I built CodeAtlas for my own projects and test every release on them. Numbers be
 | **MezarBot**, a Discord bot (music, moderation, private voice rooms) | Python, discord.py | 48 / 19,133 | 0.3 s | 7 unused helpers (UI formatters, DB helpers), 5 cycles in the music player state machine |
 | **Twinely**, a shared calendar app | Rust (axum) + SvelteKit + TS | 172 / 16,427 | 0.3 s | 0 unreferenced, 1 cycle, health 92/100 |
 | **pallets/flask** ([live demo](https://kutyfuty.github.io/codeatlas/demo/flask/)) | Python | 83 / 18,472 | 0.2 s | top hubs `Flask`, `render_template`, `url_for`; 2 cycles |
+| **django/django** ([live demo](https://kutyfuty.github.io/codeatlas/demo/django/)) | Python | 3,004 / 558,059 | 9 s | 63 cycles; production hubs `ValidationError`, `ImproperlyConfigured` once tests are hidden |
 
 Framework awareness is what makes these numbers useful: discord.py cogs, axum handlers passed to routers, `impl Trait for` blocks, Svelte `onclick={save}`, Cloudflare `onRequest`, `getattr(self, "fire")` and pytest tests are recognised, so on the same projects version 0.4.1 reported **1,220 / 362 / 222** "dead" functions, almost all false alarms.
 
@@ -60,6 +61,18 @@ codeatlas check . --baseline origin/main   # CI gate: fail only on NEW cycles / 
 ```
 
 Languages: Python (full `ast`), JavaScript, TypeScript and Svelte (structural parser, optional Tree-sitter), Go, Rust, Java, C and C++ (structural parser, optional Tree-sitter: `pip install "codeatlas-viz[treesitter]"`).
+
+## Built for big codebases too
+
+A 3,000-file repository has tens of thousands of functions; drawing all of them at once helps nobody. So the UI starts where people start:
+
+- **Folder overview first** on large repos, with tests hidden, edges weighted by how many calls cross between folders. ([Django demo](https://kutyfuty.github.io/codeatlas/demo/django/))
+- **Focus mode**: pick any function and see its callers in columns on the left and callees on the right, two hops deep. Readable at any repo size.
+- **Blast radius that stays readable**: the closest 80 callers are drawn, the rest are listed, and a "where it lands" summary shows which folders take the hit.
+- **"Start here" panel** with the busiest function, the first circular dependency and the unreferenced list one click away.
+- Fast: on Django (44,000 symbols, 58,000 call edges) clicks respond in under 0.4 s and the static demo transfers ~1.4 MB.
+
+![Focus mode on Django's ValidationError: callers in columns, blast radius in red](https://raw.githubusercontent.com/kutyfuty/codeatlas/main/docs/screenshot-focus-django.jpg)
 
 ## Use it with your coding agent (MCP)
 
@@ -136,7 +149,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: kutyfuty/codeatlas@v0.6.0
+      - uses: kutyfuty/codeatlas@v0.7.0
         with:
           baseline-only: "true"
           comment-on-pr: "true"

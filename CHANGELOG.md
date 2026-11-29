@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.7.0 (2026-11-29)
+
+**Usability on large codebases** (measured on Django: 3,004 files, 44k symbols, 58k edges)
+- Large repos open on a folder overview (folders merged to two levels) with tests hidden; folder edges are weighted by call volume.
+- Focus mode lays out the selected function's callers (left) and callees (right) in columns, two hops deep; it turns on automatically when you pick a function in a large graph.
+- "Hide tests" toggle: hubs and fan-in/out reflect production code; the dead-code list still counts calls from tests.
+- Blast radius draws the 80 closest callers, lists the rest and summarises "where it lands" by folder; switching views clears stale highlights.
+- Labels show for important nodes and appear as you zoom in.
+- "Start here" panel: busiest function, its blast radius, first cycle, unreferenced list.
+- Clicks respond in ~0.1–0.4 s instead of 0.8–2 s (nodes are ranked once per view instead of re-sorted per click).
+- Static sites store edges by index: Django's graph.json 26 MB → 15 MB (1.4 MB gzipped).
+
+**Safety and robustness**
+- `export --format site` refuses to write into a non-empty folder it did not create (protects e.g. an existing `assets/`).
+- CLI shows a scanning notice with file count and duration on interactive terminals.
+- The MCP server answers `initialize` immediately and scans on the first tool call (no client start-up timeouts on big repos).
+
 ## 0.6.0 (2026-11-29)
 
 **New**

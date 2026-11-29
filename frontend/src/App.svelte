@@ -10,6 +10,17 @@
   let search = $state('');
   let langFilter = $state('all');
   let focusOnly = $state(false);
+  let hideTests = $state(false);
+  let firstLoad = true;
+  // Folders deeper than this are merged into their ancestor so big repos stay readable.
+  let folderDepthLimit = 99;
+  const LARGE_GRAPH = 600;
+
+  const TEST_PATH_RE = /(^|\/)(tests?|__tests__|spec|e2e)\//i;
+  const TEST_FILE_RE = /(^|\/)test_[^/]*$|_test\.(py|go)$|\.(test|spec)\.[a-z]+$/i;
+  function isTestPath(f) {
+    return TEST_PATH_RE.test(f) || TEST_FILE_RE.test(f);
+  }
   let selectedId = $state(null);
   let pathTargetId = $state('');
   let highlightedCycle = $state(null);
@@ -63,8 +74,18 @@
         ? await fetch('graph.json')
         : await fetch(rescan ? '/api/graph?rescan=1' : '/api/graph');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
+      const data = expandCompact(await res.json());
       siteMeta = data.site || {};
+      if (firstLoad) {
+        firstLoad = false;
+        const files = data.files.length;
+        const tests = data.files.filter((f) => isTestPath(f.path)).length;
+        // Big repos open on the folder overview with tests hidden: the symbol hairball of a
+        // 3,000-file project tells nobody anything on first sight.
+        if (files > 150 && tests / Math.max(files, 1) > 0.15) hideTests = true;
+        if (files > 400 && !PRESENT) viewMode = 'folders';
+      }
+      folderDepthLimit = data.files.length > 150 ? 2 : 99;
       graph = data;
       impactData = null;
       recomputeLayout();
@@ -77,6 +98,19 @@
     } finally {
       loading = false;
     }
+  }
+
+  // Static sites store edges as [sourceIndex, targetIndex, count] to stay small.
+  function expandCompact(data) {
+    if (data.format !== 'compact') return data;
+    const ids = data.nodes.map((n) => n.id);
+    const paths = data.files.map((f) => f.path);
+    return {
+      ...data,
+      edges: data.edges.map(([s, t, c]) => ({ source: ids[s], target: ids[t], call_count: c })),
+      file_edges: data.file_edges.map(([s, t, c]) => ({ source: paths[s], target: paths[t], call_count: c })),
+      cycles: data.cycles.map((cyc) => cyc.map((i) => ids[i])),
+    };
   }
 
   function buildFileNodesAndEdges(data) {
@@ -226,9 +260,10 @@
     }
   }
 
-  function folderOf(filePath) {
-    const idx = filePath.lastIndexOf('/');
-    return idx === -1 ? '(root)' : filePath.slice(0, idx);
+  function folderOf(filePath, depth = folderDepthLimit) {
+    const parts = filePath.split('/');
+    parts.pop();
+    return parts.length ? parts.slice(0, depth).join('/') : '(root)';
   }
 
   function buildFolderNodesAndEdges(data) {
@@ -293,27 +328,16 @@
 
   function recomputeLayout() {
     if (!graph) return;
-    if (viewMode === 'files') {
-      const { nodes, edges } = buildFileNodesAndEdges(graph);
-      layoutNodes(nodes, edges);
-    } else if (viewMode === 'folders') {
-      const { nodes, edges } = buildFolderNodesAndEdges(graph);
-      layoutNodes(nodes, edges);
-    } else {
-      const sorted = [...graph.nodes].sort(
-        (a, b) => (b.fan_in + b.fan_out) - (a.fan_in + a.fan_out)
-      );
-      layoutNodes(sorted, graph.edges);
-    }
+    layoutNodes(rankedNodes, activeData.edges);
   }
 
-  function fitToView(nodes, posMap = positions) {
+  function fitToView(nodes, posMap = null) {
     if (!canvasEl || !nodes || nodes.length === 0) return;
     const width = canvasEl.clientWidth || 900;
     const height = canvasEl.clientHeight || 600;
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     for (const n of nodes) {
-      const p = posMap[n.id];
+      const p = posMap ? posMap[n.id] : posOf(n.id);
       if (!p) continue;
       if (p.x < minX) minX = p.x;
       if (p.x > maxX) maxX = p.x;
@@ -476,6 +500,7 @@
 
   async function selectNode(node) {
     selectedId = node.id;
+    if (viewMode === 'symbols' && activeData.nodes.length > LARGE_GRAPH) focusOnly = true;
     pathTargetId = '';
     highlightedCycle = null;
     snippet = null;
@@ -523,16 +548,54 @@
     pathTargetId = '';
     focusOnly = false;
     highlightedCycle = null;
+    impactData = null;
     snippet = null;
     recomputeLayout();
   }
 
-  let activeData = $derived.by(() => {
-    if (!graph) return { nodes: [], edges: [] };
-    if (viewMode === 'files') return buildFileNodesAndEdges(graph);
-    if (viewMode === 'folders') return buildFolderNodesAndEdges(graph);
-    return { nodes: graph.nodes, edges: graph.edges };
+  function toggleHideTests() {
+    hideTests = !hideTests;
+    selectedId = null;
+    focusOnly = false;
+    impactData = null;
+    recomputeLayout();
+  }
+
+  // The graph as the user wants to see it (optionally without test code), with fan-in/out
+  // recomputed so hubs reflect production code only.
+  let baseGraph = $derived.by(() => {
+    if (!graph || !hideTests) return graph;
+    const keepNodes = graph.nodes.filter((n) => !isTestPath(n.file));
+    const keep = new Set(keepNodes.map((n) => n.id));
+    const edges = graph.edges.filter((e) => keep.has(e.source) && keep.has(e.target));
+    const fin = new Map();
+    const fout = new Map();
+    for (const e of edges) {
+      fout.set(e.source, (fout.get(e.source) || 0) + 1);
+      fin.set(e.target, (fin.get(e.target) || 0) + 1);
+    }
+    return {
+      ...graph,
+      nodes: keepNodes.map((n) => ({ ...n, fan_in: fin.get(n.id) || 0, fan_out: fout.get(n.id) || 0 })),
+      edges,
+      files: graph.files.filter((f) => !isTestPath(f.path)),
+      file_edges: (graph.file_edges || []).filter((e) => !isTestPath(e.source) && !isTestPath(e.target)),
+    };
   });
+
+  let activeData = $derived.by(() => {
+    if (!baseGraph) return { nodes: [], edges: [] };
+    if (viewMode === 'files') return buildFileNodesAndEdges(baseGraph);
+    if (viewMode === 'folders') return buildFolderNodesAndEdges(baseGraph);
+    return { nodes: baseGraph.nodes, edges: baseGraph.edges };
+  });
+
+  // Sorted once per view: every list, cap and layout below walks this order instead of
+  // re-sorting tens of thousands of nodes on each click.
+  let rankedNodes = $derived(
+    [...activeData.nodes].sort((a, b) => (b.fan_in + b.fan_out) - (a.fan_in + a.fan_out))
+  );
+  let rankIndex = $derived(new Map(rankedNodes.map((n, i) => [n.id, i])));
 
   let adjMaps = $derived.by(() => {
     const nodeMap = new Map();
@@ -567,41 +630,110 @@
     return new Set();
   });
 
+  // Only the closest/most important part of a big blast radius is drawn; the full list stays
+  // in the sidebar. Thousands of red lines into one dot help nobody.
+  const IMPACT_DRAW_LIMIT = 80;
+  let impactShown = $derived.by(() => {
+    if (!impactData) return new Set();
+    if (viewMode === 'files') return new Set((impactData.impacted_files || []).slice(0, IMPACT_DRAW_LIMIT));
+    if (viewMode === 'symbols') {
+      return new Set((impactData.impacted_symbols || []).slice(0, IMPACT_DRAW_LIMIT).map((s) => s.id));
+    }
+    return new Set();
+  });
+
+  let impactByFolder = $derived.by(() => {
+    if (!impactData) return [];
+    const counts = new Map();
+    for (const sym of impactData.impacted_symbols || []) {
+      const dir = folderOf(sym.file, 2);
+      counts.set(dir, (counts.get(dir) || 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6);
+  });
+
+  // Focus mode: callers in columns on the left, callees on the right, two hops deep.
+  // Readable at any repository size, unlike the full graph.
+  const EGO_PER_COLUMN = 18;
+  let egoLayout = $derived.by(() => {
+    if (!focusOnly || !selectedId || !adjMaps.nodeMap.has(selectedId)) return null;
+    const columns = new Map([[0, [selectedId]]]);
+    const placed = new Set([selectedId]);
+    const hidden = { callers: 0, callees: 0 };
+    for (const [dir, map, key] of [[-1, adjMaps.inMap, 'callers'], [1, adjMaps.outMap, 'callees']]) {
+      let frontier = [selectedId];
+      for (let hop = 1; hop <= 2; hop++) {
+        const next = [];
+        for (const id of frontier) {
+          for (const nb of map.get(id) || []) {
+            if (!placed.has(nb)) {
+              placed.add(nb);
+              next.push(nb);
+            }
+          }
+        }
+        next.sort((a, b) => (rankIndex.get(a) ?? 1e9) - (rankIndex.get(b) ?? 1e9));
+        const cap = hop === 1 ? EGO_PER_COLUMN : Math.floor(EGO_PER_COLUMN / 2);
+        hidden[key] += Math.max(0, next.length - cap);
+        const shown = next.slice(0, cap);
+        if (shown.length) columns.set(dir * hop, shown);
+        frontier = shown;
+      }
+    }
+    const pos = {};
+    const nodes = [];
+    for (const [col, ids] of columns) {
+      ids.forEach((id, i) => {
+        pos[id] = { x: col * 320, y: (i - (ids.length - 1) / 2) * 62 };
+        const n = adjMaps.nodeMap.get(id);
+        if (n) nodes.push(n);
+      });
+    }
+    return { nodes, pos, hidden };
+  });
+
+  $effect(() => {
+    if (egoLayout) {
+      const layout = egoLayout;
+      requestAnimationFrame(() => fitToView(layout.nodes, layout.pos));
+    }
+  });
+
+  function posOf(id) {
+    return (egoLayout && egoLayout.pos[id]) || positions[id];
+  }
+
   let visibleNodes = $derived.by(() => {
+    if (egoLayout) return egoLayout.nodes;
     const q = search.trim().toLowerCase();
-    let base = activeData.nodes.filter((n) => {
-      if (langFilter !== 'all' && n.language !== langFilter) return false;
-      if (q && !n.name.toLowerCase().includes(q) && !n.file.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
-    });
-
-    if (focusOnly && selectedId) {
-      const neighborIds = new Set([selectedId]);
-      for (const tgt of adjMaps.outMap.get(selectedId) || []) neighborIds.add(tgt);
-      for (const src of adjMaps.inMap.get(selectedId) || []) neighborIds.add(src);
-      base = base.filter((n) => neighborIds.has(n.id));
+    const out = [];
+    const ids = new Set();
+    for (const n of rankedNodes) {
+      if (out.length >= 250) break;
+      if (langFilter !== 'all' && n.language !== langFilter) continue;
+      if (q && !n.name.toLowerCase().includes(q) && !n.file.toLowerCase().includes(q)) continue;
+      out.push(n);
+      ids.add(n.id);
     }
-
-    // Prioritize highest-connectivity hubs and always keep selected/cycle/impact nodes visible
-    const sorted = [...base]
-      .sort((a, b) => (b.fan_in + b.fan_out) - (a.fan_in + a.fan_out));
-    const capped = sorted.slice(0, 250);
-    const cappedIds = new Set(capped.map((n) => n.id));
-    for (const extra of activeData.nodes) {
-      if (
-        !cappedIds.has(extra.id) &&
-        (extra.id === selectedId ||
-          cycleNodeSet.has(extra.id) ||
-          impactSeedSet.has(extra.id) ||
-          impactUpstreamSet.has(extra.id))
-      ) {
-        capped.push(extra);
-        cappedIds.add(extra.id);
+    // Always keep the selection, a highlighted cycle and the drawn part of the blast radius.
+    for (const id of [selectedId, ...cycleNodeSet, ...impactSeedSet, ...impactShown]) {
+      if (id && !ids.has(id)) {
+        const n = adjMaps.nodeMap.get(id);
+        if (n) {
+          out.push(n);
+          ids.add(id);
+        }
       }
     }
-    return capped;
+    return out;
+  });
+
+  let neighborSet = $derived.by(() => {
+    const s = new Set();
+    if (!selectedId) return s;
+    for (const id of adjMaps.inMap.get(selectedId) || []) s.add(id);
+    for (const id of adjMaps.outMap.get(selectedId) || []) s.add(id);
+    return s;
   });
 
   let visibleIds = $derived(new Set(visibleNodes.map((n) => n.id)));
@@ -626,26 +758,27 @@
     return [...ids].map((id) => adjMaps.nodeMap.get(id)).filter(Boolean);
   });
 
+  // Uses the unfiltered graph: a helper only called from tests is not dead.
   let deadSymbols = $derived.by(() => {
     if (!graph) return [];
     return graph.nodes.filter(
-      (n) => n.kind !== 'class' && n.fan_in === 0 && !n.ref_count && (langFilter === 'all' || n.language === langFilter)
+      (n) =>
+        n.kind !== 'class' &&
+        n.fan_in === 0 &&
+        !n.ref_count &&
+        (!hideTests || !isTestPath(n.file)) &&
+        (langFilter === 'all' || n.language === langFilter)
     );
   });
 
   let filteredHubs = $derived.by(() => {
-    if (!graph) return [];
-    if (viewMode === 'symbols') {
-      if (langFilter === 'all') return graph.stats.hotspots;
-      return graph.nodes
-        .filter((n) => n.language === langFilter && (n.fan_in + n.fan_out) > 0)
-        .sort((a, b) => (b.fan_in + b.fan_out) - (a.fan_in + a.fan_out))
-        .slice(0, 10);
+    const out = [];
+    for (const n of rankedNodes) {
+      if (out.length >= 10) break;
+      if (langFilter !== 'all' && n.language !== langFilter) continue;
+      if (n.fan_in + n.fan_out > 0) out.push(n);
     }
-    return activeData.nodes
-      .filter((n) => langFilter === 'all' || n.language === langFilter)
-      .sort((a, b) => (b.fan_in + b.fan_out) - (a.fan_in + a.fan_out))
-      .slice(0, 10);
+    return out;
   });
 
   // Shortest directed call path from selectedId -> pathTargetId via BFS
@@ -693,12 +826,9 @@
       }
     }
     const items = [...reachable].map((id) => adjMaps.nodeMap.get(id)).filter(Boolean);
-    if (items.length < 250) {
-      const topRest = [...activeData.nodes]
-        .filter((n) => n.id !== selectedId && !reachable.has(n.id))
-        .sort((a, b) => (b.fan_in + b.fan_out) - (a.fan_in + a.fan_out))
-        .slice(0, 250 - items.length);
-      items.push(...topRest);
+    for (const n of rankedNodes) {
+      if (items.length >= 250) break;
+      if (n.id !== selectedId && !reachable.has(n.id)) items.push(n);
     }
     return items;
   });
@@ -921,14 +1051,18 @@
         <option value="c">C</option>
         <option value="cpp">C++</option>
       </select>
-      <label class="toggle">
+      <label class="toggle" title="Show only the selected symbol, its callers (left) and callees (right)">
         <input
           type="checkbox"
           bind:checked={focusOnly}
-          disabled={!selectedId}
-          onchange={() => { if (focusOnly && selectedId) centerOnNode(selectedId); }}
+          disabled={!selectedId || viewMode === 'folders'}
+          onchange={() => { if (!focusOnly) requestAnimationFrame(() => fitToView(rankedNodes.slice(0, 250))); }}
         />
-        Focus 1-hop
+        Focus
+      </label>
+      <label class="toggle" title="Hide test files from the graph, hubs and dead-code list">
+        <input type="checkbox" checked={hideTests} onchange={toggleHideTests} />
+        Hide tests
       </label>
       {#if !STATIC_MODE}
         <button
@@ -1083,6 +1217,21 @@
                 {impactData.summary.impacted_symbol_count} upstream ·
                 {impactData.summary.entrypoint_count} entrypoints
               </p>
+              {#if impactByFolder.length > 1}
+                <h4>Where it lands</h4>
+                <ul class="folder-bars">
+                  {#each impactByFolder as [dir, cnt]}
+                    <li>
+                      <span class="fb-name" title={dir}>{dir}</span>
+                      <span class="fb-bar" style:width={`${Math.max(6, (cnt / impactByFolder[0][1]) * 100)}%`}></span>
+                      <span class="fb-num">{cnt}</span>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+              {#if (impactData.impacted_symbols?.length || 0) > IMPACT_DRAW_LIMIT && viewMode === 'symbols'}
+                <p class="muted">The graph draws the {IMPACT_DRAW_LIMIT} closest callers; the full list is below.</p>
+              {/if}
               {#if impactData.affected_entrypoints?.length}
                 <h4>Entrypoints ({impactData.affected_entrypoints.length})</h4>
                 <ul class="list">
@@ -1218,8 +1367,8 @@
 
           <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
             {#each visibleEdges as edge}
-              {@const a = positions[edge.source]}
-              {@const b = positions[edge.target]}
+              {@const a = posOf(edge.source)}
+              {@const b = posOf(edge.target)}
               {#if a && b}
                 {@const inPath = pathEdgeSet.has(`${edge.source}->${edge.target}`)}
                 {@const inCycle = cycleNodeSet.has(edge.source) && cycleNodeSet.has(edge.target)}
@@ -1231,7 +1380,13 @@
                   x2={b.x}
                   y2={b.y}
                   stroke={inPath ? '#22c55e' : inImpact ? '#ef4444' : inCycle ? '#f97316' : active ? '#38bdf8' : '#334155'}
-                  stroke-width={inPath || inCycle || inImpact ? 2.8 : active ? 2.2 : 1.2}
+                  stroke-width={inPath || inCycle || inImpact
+                    ? 2.8
+                    : active
+                      ? 2.2
+                      : viewMode === 'folders'
+                        ? Math.min(7, 1 + Math.log2(edge.call_count || 1) * 0.8)
+                        : 1.2}
                   stroke-opacity={(selectedId || highlightedCycle || impactData) && !active ? 0.18 : 0.88}
                   marker-end={inPath ? 'url(#arrow-path)' : inImpact ? 'url(#arrow-impact)' : inCycle ? 'url(#arrow-cycle)' : active ? 'url(#arrow-active)' : 'url(#arrow)'}
                 />
@@ -1239,7 +1394,7 @@
             {/each}
 
             {#each visibleNodes as node}
-              {@const p = positions[node.id] || { x: 0, y: 0 }}
+              {@const p = posOf(node.id) || { x: 0, y: 0 }}
               {@const isSel = selectedId === node.id}
               {@const inCycle = cycleNodeSet.has(node.id)}
               {@const isSeed = impactSeedSet.has(node.id)}
@@ -1263,9 +1418,11 @@
                   stroke={isSel ? '#f8fafc' : isSeed ? '#ef4444' : isUp ? '#f59e0b' : inCycle ? '#f97316' : color}
                   stroke-width={isSel || inCycle || isSeed || isUp ? 3 : 2}
                 />
-                <text y="26" text-anchor="middle" class="node-label">
-                  {node.name.length > 22 ? node.name.slice(0, 20) + '…' : node.name}
-                </text>
+                {#if egoLayout || zoom >= 1.15 || isSel || inCycle || isSeed || neighborSet.has(node.id) || viewMode === 'folders' || (rankIndex.get(node.id) ?? 999) < 40}
+                  <text y="26" text-anchor="middle" class="node-label" class:label-strong={isSel || Boolean(egoLayout)}>
+                    {node.name.length > 26 ? node.name.slice(0, 24) + '…' : node.name}
+                  </text>
+                {/if}
               </g>
             {/each}
           </g>
@@ -1281,6 +1438,9 @@
           </span>
           <h2>{selectedNode.name}</h2>
           <p class="file-loc">{selectedNode.file}:{selectedNode.start_line}-{selectedNode.end_line}</p>
+          {#if egoLayout && (egoLayout.hidden.callers || egoLayout.hidden.callees)}
+            <p class="muted">Focus view shows the most connected neighbours; {egoLayout.hidden.callers} more callers and {egoLayout.hidden.callees} more callees are listed below.</p>
+          {/if}
           {#if selectedNode.docstring}
             <p class="doc">{selectedNode.docstring}</p>
           {/if}
@@ -1387,8 +1547,42 @@
         </div>
       {:else}
         <div class="empty-insp">
-          <p>Click any node in the graph or sidebar to inspect its callers, callees, and source code.</p>
-          <p class="muted">Tip: Drag nodes to rearrange, scroll to zoom at cursor, switch between Symbols &amp; Files, or trace paths between functions.</p>
+          <h3>Start here</h3>
+          {#if graph}
+            <div class="start-list">
+              {#if viewMode !== 'symbols'}
+                <button class="start-btn" onclick={() => switchView('symbols')}>
+                  <strong>Open the function map</strong>
+                  <span>See who calls what. Pick any function to focus on its callers and callees.</span>
+                </button>
+              {/if}
+              {#if filteredHubs[0] && viewMode === 'symbols'}
+                <button class="start-btn" onclick={() => selectNode(filteredHubs[0])}>
+                  <strong>Explore the busiest function: {filteredHubs[0].name}</strong>
+                  <span>Called from {filteredHubs[0].fan_in} places. Changing it affects the most code.</span>
+                </button>
+              {/if}
+              {#if filteredHubs[0] && viewMode === 'symbols'}
+                <button class="start-btn" onclick={async () => { await selectNode(filteredHubs[0]); loadImpact({ symbol: filteredHubs[0].id }); }}>
+                  <strong>What breaks if it changes?</strong>
+                  <span>Trace the blast radius and get a risk level with reasons.</span>
+                </button>
+              {/if}
+              {#if graph.cycles.length}
+                <button class="start-btn" onclick={() => { if (viewMode !== 'symbols') switchView('symbols'); sidebarTab = 'cycles'; highlightedCycle = graph.cycles[0]; }}>
+                  <strong>See circular dependency #1 of {graph.cycles.length}</strong>
+                  <span>Functions that call each other in a loop are hard to change safely.</span>
+                </button>
+              {/if}
+              {#if deadSymbols.length}
+                <button class="start-btn" onclick={() => (sidebarTab = 'dead')}>
+                  <strong>Review {deadSymbols.length} unreferenced functions</strong>
+                  <span>Nothing calls them. Candidates for deletion; check dynamic use first.</span>
+                </button>
+              {/if}
+            </div>
+          {/if}
+          <p class="muted">Scroll to zoom, drag to pan. Labels appear as you zoom in.</p>
         </div>
       {/if}
     </aside>
@@ -1925,5 +2119,70 @@
   .shell.present {
     height: 100vh;
     overflow: hidden;
+  }
+
+  .label-strong {
+    fill: #f8fafc;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .folder-bars {
+    list-style: none;
+    padding: 0;
+    margin: 0.2rem 0 0.6rem;
+    display: grid;
+    gap: 0.25rem;
+    font-size: 0.74rem;
+  }
+  .folder-bars li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 70px 34px;
+    align-items: center;
+    gap: 0.4rem;
+  }
+  .fb-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #cbd5e1;
+  }
+  .fb-bar {
+    height: 7px;
+    border-radius: 4px;
+    background: #ef4444;
+    opacity: 0.75;
+  }
+  .fb-num {
+    text-align: right;
+    color: #94a3b8;
+    font-variant-numeric: tabular-nums;
+  }
+  .start-list {
+    display: grid;
+    gap: 0.5rem;
+    margin: 0.4rem 0 0.8rem;
+  }
+  .start-btn {
+    text-align: left;
+    background: #0f172a;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    padding: 0.6rem 0.7rem;
+    color: #e2e8f0;
+    cursor: pointer;
+    display: grid;
+    gap: 0.2rem;
+  }
+  .start-btn:hover,
+  .start-btn:focus-visible {
+    border-color: #38bdf8;
+    outline: none;
+  }
+  .start-btn strong {
+    font-size: 0.86rem;
+  }
+  .start-btn span {
+    font-size: 0.76rem;
+    color: #94a3b8;
   }
 </style>

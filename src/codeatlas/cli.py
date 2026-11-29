@@ -33,8 +33,27 @@ from .init_config import render_config, suggest_rules, write_config
 from .site import export_site, render_badge, render_card
 
 
-def _print_summary(root: Path) -> int:
+def _scan(root: Path):
+    """scan_directory with a short notice on interactive terminals (big repos take seconds)."""
+    import time
+
+    interactive = sys.stderr.isatty()
+    if interactive:
+        print(f"Scanning {root} ...", end="", file=sys.stderr, flush=True)
+    started = time.perf_counter()
     graph = scan_directory(root)
+    if interactive:
+        print(
+            f"\r{len(graph.files)} files, {len(graph.nodes)} symbols in {time.perf_counter() - started:.1f}s"
+            + " " * 10,
+            file=sys.stderr,
+            flush=True,
+        )
+    return graph
+
+
+def _print_summary(root: Path) -> int:
+    graph = _scan(root)
     stats = graph.stats()
 
     print(f"CodeAtlas v{__version__} — {graph.root}")
@@ -76,7 +95,7 @@ def _handle_export(
     embed_source: bool = False,
 ) -> int:
     normalized = {"md": "markdown", "mmd": "mermaid"}.get(fmt, fmt)
-    graph = scan_directory(root)
+    graph = _scan(root)
     if normalized == "site":
         if not output:
             print("Error: --format site needs an output directory: -o site/", file=sys.stderr)
@@ -235,7 +254,7 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 return 1
-        graph = scan_directory(target)
+        graph = _scan(target)
         impact = compute_impact(
             graph,
             changed_files=args.files or None,
@@ -267,7 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.max_dead_ratio is not None:
             cfg.max_dead_ratio = args.max_dead_ratio
 
-        graph = scan_directory(target)
+        graph = _scan(target)
         if args.baseline_json or args.baseline:
             try:
                 if args.baseline_json:
@@ -303,7 +322,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
-        head_graph = scan_directory(target)
+        head_graph = _scan(target)
         diff_res = compare_graphs(base_graph, head_graph, config=cfg, base_label=base_label)
         impact_res = None
         if args.with_impact:
@@ -331,7 +350,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "mcp":
         return serve_mcp_stdio(target)
     if args.command == "init":
-        graph = scan_directory(target)
+        graph = _scan(target)
         if args.print_only:
             print(render_config(graph))
             return 0
@@ -344,7 +363,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Next: codeatlas check .   (or in CI: codeatlas check . --baseline origin/main)")
         return 0
     if args.command == "serve":
-        graph = scan_directory(target)
+        graph = _scan(target)
         try:
             serve_graph(
                 target,

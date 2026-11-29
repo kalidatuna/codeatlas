@@ -144,15 +144,31 @@ class CodeAtlasMCPServer:
 
     def __init__(self, root: Path, graph: CodeGraph | None = None) -> None:
         self.root = root.resolve()
-        self.graph = graph if graph is not None else scan_directory(self.root)
-        self._fingerprint = self._compute_fingerprint()
+        # Scanned lazily on the first tool call so `initialize` answers instantly even on
+        # repositories that take several seconds to scan (MCP clients time out on startup).
+        self._graph = graph
+        self._fingerprint: tuple[int, float] | None = self._compute_fingerprint() if graph is not None else None
+
+    @property
+    def graph(self) -> CodeGraph:
+        if self._graph is None:
+            self._graph = scan_directory(self.root)
+            self._fingerprint = self._compute_fingerprint()
+        return self._graph
+
+    @graph.setter
+    def graph(self, value: CodeGraph) -> None:
+        self._graph = value
 
     def _compute_fingerprint(self) -> tuple[int, float]:
         """Cheap change detector: number of scanned files and their newest mtime."""
-        base = Path(self.graph.root)
+        graph = self._graph
+        if graph is None:
+            return (0, 0.0)
+        base = Path(graph.root)
         newest = 0.0
         count = 0
-        for f in self.graph.files:
+        for f in graph.files:
             try:
                 newest = max(newest, (base / f.path).stat().st_mtime)
                 count += 1
@@ -162,6 +178,9 @@ class CodeAtlasMCPServer:
 
     def _refresh_if_stale(self) -> None:
         """Agents edit code between tool calls; rescan when a scanned file changed."""
+        if self._graph is None:
+            _ = self.graph
+            return
         if self._compute_fingerprint() != self._fingerprint:
             self.graph = scan_directory(self.root)
             self._fingerprint = self._compute_fingerprint()
