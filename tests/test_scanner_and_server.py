@@ -251,14 +251,50 @@ def test_server_api_graph_and_file_security(tmp_path: Path) -> None:
         except urllib.error.HTTPError as err:
             assert err.code == 404
 
-        # Huge file > 2 MB must return 413 Request Entity Too Large
+        # Files outside the scanned graph (secrets, oversized files, .git internals) are never served
+        (repo / ".env").write_text("SECRET_KEY=abc123\n", encoding="utf-8")
         big = repo / "huge.py"
         big.write_text("# " + ("x" * 2_100_000), encoding="utf-8")
+        for rel in (".env", "huge.py", ".git/config"):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/file?path={rel}")
+                assert False, f"Expected HTTPError 403 for {rel}"
+            except urllib.error.HTTPError as err:
+                assert err.code == 403
+
+        # No wildcard CORS header: other websites must not read API responses
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health") as resp:
+            assert resp.headers.get("Access-Control-Allow-Origin") is None
+
+        # DNS rebinding: requests addressed to a foreign Host are refused
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/graph", headers={"Host": f"evil.example:{port}"}
+        )
         try:
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/file?path=huge.py")
-            assert False, "Expected HTTPError 413"
+            urllib.request.urlopen(req)
+            assert False, "Expected HTTPError 403 for foreign Host header"
         except urllib.error.HTTPError as err:
-            assert err.code == 413
+            assert err.code == 403
+
+        # Browser-initiated cross-site API calls are refused
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/graph?rescan=1", headers={"Sec-Fetch-Site": "cross-site"}
+        )
+        try:
+            urllib.request.urlopen(req)
+            assert False, "Expected HTTPError 403 for cross-site request"
+        except urllib.error.HTTPError as err:
+            assert err.code == 403
+
+        # A git ref that looks like an option must be rejected, not passed to git
+        victim = repo / "victim.txt"
+        victim.write_text("keep", encoding="utf-8")
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/impact?diff=--output={victim}")
+            assert False, "Expected HTTPError 400 for option-like git ref"
+        except urllib.error.HTTPError as err:
+            assert err.code == 400
+        assert victim.read_text(encoding="utf-8") == "keep"
 
         # Binding a second server to the exact same active port must raise OSError
         try:

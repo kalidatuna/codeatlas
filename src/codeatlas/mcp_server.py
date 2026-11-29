@@ -8,11 +8,22 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from . import __version__
-from .analysis import compute_impact, evaluate_check, load_config, resolve_symbols, shortest_path
+from .analysis import (
+    compute_impact,
+    evaluate_check,
+    load_config,
+    resolve_symbols,
+    shortest_path,
+    validate_git_ref,
+)
 from .models import CodeGraph
 from .scanner import scan_directory
 
 PROTOCOL_VERSION = "2024-11-05"
+
+
+class UnknownToolError(LookupError):
+    """Raised for tools/call requests naming a tool this server does not provide."""
 
 
 def _tool_definitions() -> list[dict[str, Any]]:
@@ -171,6 +182,8 @@ class CodeAtlasMCPServer:
             file_arg = arguments.get("file")
             sym_arg = arguments.get("symbol")
             git_ref = arguments.get("git_ref")
+            if git_ref:
+                git_ref = validate_git_ref(str(git_ref))
             max_depth = max(1, min(20, int(arguments.get("max_depth") or 8)))
             return compute_impact(
                 self.graph,
@@ -202,7 +215,7 @@ class CodeAtlasMCPServer:
                 "rule_violations": chk["violations"],
             }
 
-        raise KeyError(f"Unknown tool: {name}")
+        raise UnknownToolError(f"Unknown tool: {name}")
 
     def handle_message(self, msg: Any) -> dict[str, Any] | None:
         """Process one JSON-RPC 2.0 request or notification."""
@@ -252,7 +265,7 @@ class CodeAtlasMCPServer:
                         "isError": False,
                     },
                 }
-            except KeyError as exc:
+            except UnknownToolError as exc:
                 return {
                     "jsonrpc": "2.0",
                     "id": msg_id,

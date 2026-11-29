@@ -70,6 +70,11 @@ def _load_gitignore(root: Path) -> list[str]:
     return patterns
 
 
+def _is_virtualenv(dir_path: Path) -> bool:
+    """Detect Python virtual environments regardless of their folder name (`.venv311`, `py-env`, ...)."""
+    return (dir_path / "pyvenv.cfg").is_file()
+
+
 def _is_ignored(rel_posix: str, name: str, compiled_patterns: list[re.Pattern[str]]) -> bool:
     if name in DEFAULT_IGNORE_DIRS:
         return True
@@ -276,6 +281,7 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
                     d,
                     compiled_patterns,
                 )
+                and not _is_virtualenv(Path(dirpath) / d)
             )
 
             for fname in sorted(filenames):

@@ -23,6 +23,7 @@ from .analysis import (
     load_graph_from_json,
     parse_rule_spec,
     scan_git_ref,
+    validate_git_ref,
 )
 from .mcp_server import serve_mcp_stdio
 from .scanner import scan_directory
@@ -169,6 +170,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "export":
         return _handle_export(target, args.format, args.output)
     if args.command == "impact":
+        if args.git_ref:
+            try:
+                validate_git_ref(args.git_ref)
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
         graph = scan_directory(target)
         impact = compute_impact(
             graph,

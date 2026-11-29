@@ -14,25 +14,42 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .analysis import compute_impact, evaluate_check, load_config
+from .analysis import compute_impact, evaluate_check, load_config, validate_git_ref
 from .models import CodeGraph
 from .scanner import scan_directory
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 MAX_PREVIEW_BYTES = 2_000_000
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _host_name(host_header: str) -> str:
+    """Return the host part of a Host header without port, handling `[::1]:port`."""
+    host = host_header.strip().lower()
+    if host.startswith("["):
+        return host[1:].split("]", 1)[0]
+    return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
 
 
 class _AppState:
-    def __init__(self, root: Path, graph: CodeGraph) -> None:
+    def __init__(self, root: Path, graph: CodeGraph, bind_host: str = "127.0.0.1") -> None:
         self.root = root.resolve()
         self.graph = graph
         self.lock = threading.Lock()
+        self.allowed_hosts = set(_LOOPBACK_HOSTS)
+        if bind_host and bind_host not in {"0.0.0.0", "::", ""}:
+            self.allowed_hosts.add(bind_host.lower())
+        self.open_bind = bind_host in {"0.0.0.0", "::", ""}
 
     def rescan(self) -> CodeGraph:
         fresh = scan_directory(self.root)
         with self.lock:
             self.graph = fresh
         return fresh
+
+    def known_files(self) -> set[str]:
+        with self.lock:
+            return {f.path for f in self.graph.files}
 
 
 class _AtlasHandler(BaseHTTPRequestHandler):
@@ -49,7 +66,7 @@ class _AtlasHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -60,9 +77,22 @@ class _AtlasHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(content)
 
+    def _host_allowed(self) -> bool:
+        """Block DNS-rebinding: only answer requests addressed to a host we bound to."""
+        if self.state.open_bind:
+            return True
+        return _host_name(self.headers.get("Host", "")) in self.state.allowed_hosts
+
     def do_GET(self) -> None:
+        if not self._host_allowed():
+            self._send_json({"error": "Host not allowed"}, HTTPStatus.FORBIDDEN)
+            return
         parsed = urlparse(self.path)
         route = parsed.path
+        if route.startswith("/api/") and self.headers.get("Sec-Fetch-Site", "") == "cross-site":
+            # Other websites must not trigger rescans or git commands through the user's browser.
+            self._send_json({"error": "Cross-site requests are not allowed"}, HTTPStatus.FORBIDDEN)
+            return
 
         if route == "/api/health":
             self._send_json({"status": "ok"})
@@ -96,6 +126,12 @@ class _AtlasHandler(BaseHTTPRequestHandler):
         files = [f for f in qs.get("file", []) if f]
         symbols = [s for s in qs.get("symbol", []) if s]
         diff_ref = (qs.get("diff") or [""])[0].strip() or None
+        if diff_ref is not None:
+            try:
+                diff_ref = validate_git_ref(diff_ref)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
         use_git = (qs.get("git") or ["1"])[0] != "0"
         try:
             max_depth = max(1, min(20, int((qs.get("depth") or ["8"])[0])))
@@ -144,6 +180,10 @@ class _AtlasHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Missing 'path' query parameter"}, HTTPStatus.BAD_REQUEST)
             return
 
+        # Only serve source files that are part of the scanned graph (never .env, .git/, keys, ...).
+        if rel not in self.state.known_files():
+            self._send_json({"error": "Only scanned source files can be previewed"}, HTTPStatus.FORBIDDEN)
+            return
         target = (self.state.root / rel).resolve()
         try:
             target.relative_to(self.state.root)
@@ -168,7 +208,7 @@ class _AtlasHandler(BaseHTTPRequestHandler):
         total = len(all_lines)
         try:
             start = max(1, int((qs.get("start") or ["1"])[0]))
-            end = min(total, int((qs.get("end") or [str(total)])[0]))
+            end = max(0, min(total, int((qs.get("end") or [str(total)])[0])))
         except ValueError:
             self._send_json({"error": "Invalid line range"}, HTTPStatus.BAD_REQUEST)
             return
@@ -224,7 +264,7 @@ class _AtlasHTTPServer(ThreadingHTTPServer):
 
 def create_server(root: Path, graph: CodeGraph, host: str = "127.0.0.1", port: int = 4173) -> ThreadingHTTPServer:
     """Create a configured ThreadingHTTPServer without starting its loop."""
-    state = _AppState(root=root, graph=graph)
+    state = _AppState(root=root, graph=graph, bind_host=host)
     handler = partial(_AtlasHandler, state=state)
     return _AtlasHTTPServer((host, port), handler)
 
@@ -250,6 +290,11 @@ def serve_graph(
     if server is None:
         raise RuntimeError(f"Could not bind HTTP server on ports {port}-{port + 10}: {last_err}")
 
+    if host in {"0.0.0.0", "::", ""}:
+        print(
+            "Warning: listening on all interfaces; anyone on your network can browse the scanned source code.",
+            flush=True,
+        )
     actual_port = server.server_address[1]
     url = f"http://{host}:{actual_port}"
     print(f"CodeAtlas UI running at {url}  (Press Ctrl+C to stop)", flush=True)

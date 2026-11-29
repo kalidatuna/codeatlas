@@ -153,9 +153,24 @@ def load_config(root: Path, config_path: Path | None = None) -> AtlasConfig:
         raise ValueError(f"Invalid numeric threshold in {cfg_file}: {exc}") from exc
 
 
+def _strip_dot_slash(path: str) -> str:
+    """Remove leading `./` segments without eating dot-directories like `.github/`."""
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def validate_git_ref(git_ref: str) -> str:
+    """Reject refs that git could parse as options (e.g. `--output=FILE`) or that are malformed."""
+    ref = git_ref.strip()
+    if not ref or ref.startswith("-") or any(c in ref for c in "\0\n\r"):
+        raise ValueError(f"Invalid git ref: {git_ref!r}")
+    return ref
+
+
 def _match_glob(path: str, pattern: str) -> bool:
-    norm_path = path.replace("\\", "/").lstrip("./")
-    norm_pat = pattern.replace("\\", "/").lstrip("./")
+    norm_path = _strip_dot_slash(path.replace("\\", "/"))
+    norm_pat = _strip_dot_slash(pattern.replace("\\", "/"))
     if norm_pat.endswith("/"):
         norm_pat += "*"
     return fnmatch.fnmatch(norm_path, norm_pat) or fnmatch.fnmatch(f"/{norm_path}", f"/{norm_pat}")
@@ -275,7 +290,11 @@ def git_changed_files(root: Path, git_ref: str | None = None) -> tuple[list[str]
                 paths.append(p)
 
     if git_ref:
-        rc, out = _run_git(root, ["diff", "--name-only", "--relative", git_ref])
+        try:
+            git_ref = validate_git_ref(git_ref)
+        except ValueError:
+            return [], "invalid-git-ref"
+        rc, out = _run_git(root, ["diff", "--name-only", "--relative", git_ref, "--"])
         if rc == 0:
             add_lines(out)
         return paths, f"git:{git_ref}"
@@ -397,7 +416,7 @@ def _match_changed_files(graph: CodeGraph, candidates: list[str]) -> list[str]:
                 norm = p.resolve().relative_to(root_path.resolve()).as_posix()
             except ValueError:
                 pass
-        norm = norm.lstrip("./")
+        norm = _strip_dot_slash(norm)
         if norm in known_set:
             if norm not in seen:
                 seen.add(norm)
@@ -675,6 +694,7 @@ def load_graph_from_json(json_path: Path) -> CodeGraph:
 def scan_git_ref(root: Path, git_ref: str) -> CodeGraph:
     """Export a git ref via `git archive` into a temp directory and scan it without touching the worktree."""
     target_dir = root if root.is_dir() else root.parent
+    git_ref = validate_git_ref(git_ref)
     try:
         proc = subprocess.run(
             ["git", "-C", str(target_dir), "archive", "--format=tar", git_ref, "--", "."],
