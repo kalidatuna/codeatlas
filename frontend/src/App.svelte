@@ -33,6 +33,13 @@
 
   let positions = $state({});
 
+  // Static site mode (`codeatlas export --format site`): no API server, the graph is read
+  // from graph.json next to index.html and blast radius is computed in the browser.
+  const STATIC_MODE = typeof document !== 'undefined' &&
+    Boolean(document.querySelector('meta[name="codeatlas-static"]'));
+  let siteMeta = $state({});
+  let embeddedSources = null;
+
   const LANG_COLORS = {
     python: '#3b82f6',
     javascript: '#eab308',
@@ -49,9 +56,12 @@
     loading = true;
     error = '';
     try {
-      const res = await fetch(rescan ? '/api/graph?rescan=1' : '/api/graph');
+      const res = STATIC_MODE
+        ? await fetch('graph.json')
+        : await fetch(rescan ? '/api/graph?rescan=1' : '/api/graph');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      siteMeta = data.site || {};
       graph = data;
       impactData = null;
       recomputeLayout();
@@ -88,8 +98,78 @@
     return { nodes, edges: data.file_edges || [] };
   }
 
+  // Mirrors analysis.compute_impact for explicit file/symbol seeds (static site mode).
+  function computeImpactLocal(opts, maxDepth = 8) {
+    const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+    const callers = new Map();
+    for (const e of graph.edges) {
+      if (e.source === e.target) continue;
+      if (!callers.has(e.target)) callers.set(e.target, []);
+      callers.get(e.target).push(e.source);
+    }
+    const seeds = graph.nodes.filter((n) => (opts.file ? n.file === opts.file : n.id === opts.symbol));
+    const hop = new Map(seeds.map((n) => [n.id, 0]));
+    const via = new Map();
+    const queue = seeds.map((n) => n.id);
+    for (let head = 0; head < queue.length; head++) {
+      const cur = queue[head];
+      if (hop.get(cur) >= maxDepth) continue;
+      for (const c of callers.get(cur) || []) {
+        if (!hop.has(c)) {
+          hop.set(c, hop.get(cur) + 1);
+          via.set(c, cur);
+          queue.push(c);
+        }
+      }
+    }
+    const isTest = (f) => /(^|\/)(tests?|__tests__|spec|e2e)\//i.test(f) || /(^|\/)test_|_test\.(py|go)$|\.(test|spec)\./i.test(f);
+    const impacted = [];
+    const entrypoints = [];
+    const tests = [];
+    const files = new Set(seeds.map((n) => n.file));
+    for (const [id, h] of hop) {
+      const n = nodeMap.get(id);
+      if (!n) continue;
+      files.add(n.file);
+      const entry = { id: n.id, name: n.name, file: n.file, kind: n.kind, start_line: n.start_line, hop: h, fan_in: n.fan_in, via: via.get(id) || null };
+      if (h > 0) impacted.push(entry);
+      if (n.kind !== 'class' && (isTest(n.file) || n.name.startsWith('test_'))) tests.push(entry);
+      else if (n.kind !== 'class' && n.fan_in === 0) entrypoints.push(entry);
+    }
+    impacted.sort((a, b) => a.hop - b.hop || b.fan_in - a.fan_in);
+    entrypoints.sort((a, b) => a.hop - b.hop);
+    return {
+      source: 'explicit',
+      changed_files: [...new Set(seeds.map((n) => n.file))],
+      changed_symbols: seeds.map((n) => ({ id: n.id, name: n.name, file: n.file })),
+      impacted_symbols: impacted,
+      impacted_files: [...files].sort(),
+      affected_entrypoints: entrypoints,
+      affected_tests: tests,
+      summary: {
+        changed_file_count: new Set(seeds.map((n) => n.file)).size,
+        changed_symbol_count: seeds.length,
+        impacted_symbol_count: impacted.length,
+        impacted_file_count: files.size,
+        entrypoint_count: entrypoints.length,
+        test_count: tests.length,
+        max_depth: maxDepth,
+      },
+    };
+  }
+
   async function loadImpact(opts = {}) {
     if (!graph) return;
+    if (STATIC_MODE) {
+      if (!opts.file && !opts.symbol) return;
+      impactData = computeImpactLocal(opts);
+      sidebarTab = 'impact';
+      if (viewMode === 'folders') {
+        viewMode = 'symbols';
+        recomputeLayout();
+      }
+      return;
+    }
     impactLoading = true;
     try {
       const params = new URLSearchParams();
@@ -375,6 +455,22 @@
       return;
     }
     snippetLoading = true;
+    if (STATIC_MODE) {
+      try {
+        if (siteMeta.embedded_source) {
+          embeddedSources ??= await (await fetch('sources.json')).json();
+          const lines = (embeddedSources[node.file] || '').split('\n');
+          if (selectedId === node.id && embeddedSources[node.file] !== undefined) {
+            snippet = { content: lines.slice(node.start_line - 1, node.end_line).join('\n') };
+          }
+        }
+      } catch {
+        snippet = null;
+      } finally {
+        if (selectedId === node.id) snippetLoading = false;
+      }
+      return;
+    }
     try {
       const params = new URLSearchParams({
         path: node.file,
@@ -748,7 +844,7 @@
       <div>
         <strong>CodeAtlas</strong>
         {#if graph}
-          <span class="root-path">{graph.root}</span>
+          <span class="root-path" title={siteMeta.title || graph.root}>{siteMeta.title || graph.root}</span>
         {/if}
       </div>
     </div>
@@ -805,14 +901,16 @@
         />
         Focus 1-hop
       </label>
-      <button
-        class:impact-btn={Boolean(impactData)}
-        onclick={() => loadImpact({ git: true })}
-        disabled={impactLoading}
-        title="Show git diff blast radius"
-      >
-        {impactLoading ? 'Tracing...' : 'Impact'}
-      </button>
+      {#if !STATIC_MODE}
+        <button
+          class:impact-btn={Boolean(impactData)}
+          onclick={() => loadImpact({ git: true })}
+          disabled={impactLoading}
+          title="Show git diff blast radius"
+        >
+          {impactLoading ? 'Tracing...' : 'Impact'}
+        </button>
+      {/if}
       <button onclick={resetView} title="Reset pan, zoom, and filters">
         Reset
       </button>
@@ -822,9 +920,15 @@
       <button onclick={exportSvg} disabled={!visibleNodes.length} title="Download SVG">
         .svg
       </button>
-      <button onclick={() => loadGraph(true)} disabled={loading}>
-        {loading ? 'Scanning...' : 'Rescan'}
-      </button>
+      {#if STATIC_MODE}
+        <a class="made-with" href="https://github.com/kutyfuty/codeatlas" target="_blank" rel="noopener">
+          Made with CodeAtlas ↗
+        </a>
+      {:else}
+        <button onclick={() => loadGraph(true)} disabled={loading}>
+          {loading ? 'Scanning...' : 'Rescan'}
+        </button>
+      {/if}
     </div>
   </header>
 
@@ -929,7 +1033,11 @@
               {/if}
             </div>
             {#if !impactData}
-              <p class="muted">Click "Impact" in the top bar for git diff, or "Blast Radius" on any node.</p>
+              <p class="muted">
+                {STATIC_MODE
+                  ? 'Select any node and click "Trace Upstream Blast Radius" to see everything that would be affected by changing it.'
+                  : 'Click "Impact" in the top bar for git diff, or "Blast Radius" on any node.'}
+              </p>
             {:else}
               <p class="impact-meta">
                 {impactData.source} · {impactData.summary.changed_symbol_count} changed ·
@@ -1219,6 +1327,15 @@
             <p class="muted">Loading source...</p>
           {:else if snippet}
             <pre><code>{snippet.content}</code></pre>
+          {:else if STATIC_MODE && siteMeta.source_url}
+            <a
+              class="drill-btn"
+              href={`${siteMeta.source_url.replace(/\/$/, '')}/${selectedNode.file}#L${selectedNode.start_line}-L${selectedNode.end_line}`}
+              target="_blank"
+              rel="noopener"
+            >
+              View source on GitHub ↗
+            </a>
           {:else}
             <p class="muted">Source unavailable.</p>
           {/if}
@@ -1628,5 +1745,74 @@
     margin: 0.25rem 0 0.6rem;
     font-size: 0.75rem;
     color: #fbbf24;
+  }
+
+  .made-with {
+    color: #38bdf8;
+    font-size: 0.78rem;
+    text-decoration: none;
+    border: 1px solid #1e3a5f;
+    border-radius: 6px;
+    padding: 0.3rem 0.55rem;
+    white-space: nowrap;
+  }
+
+  a.drill-btn {
+    display: inline-block;
+    text-decoration: none;
+    text-align: center;
+  }
+
+  /* Phones and narrow windows: stack graph, inspector and lists instead of three columns. */
+  @media (max-width: 900px) {
+    .shell {
+      height: auto;
+      min-height: 100vh;
+      overflow: visible;
+    }
+
+    .topbar {
+      flex-wrap: wrap;
+    }
+
+    .controls {
+      flex-wrap: wrap;
+      width: 100%;
+    }
+
+    .controls input[type='search'] {
+      flex: 1 1 140px;
+      min-width: 0;
+    }
+
+    .stats {
+      flex-wrap: wrap;
+    }
+
+    .workspace {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .canvas-wrap {
+      order: 1;
+      height: 58vh;
+      min-height: 320px;
+      touch-action: none;
+    }
+
+    .inspector {
+      order: 2;
+      border-left: none;
+      border-top: 1px solid #1e293b;
+      max-height: none;
+    }
+
+    .sidebar {
+      order: 3;
+      border-right: none;
+      border-top: 1px solid #1e293b;
+      max-height: 60vh;
+    }
   }
 </style>

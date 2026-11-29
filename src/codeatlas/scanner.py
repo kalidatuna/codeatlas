@@ -44,6 +44,9 @@ _AMBIGUOUS_GLOBAL_NAMES = frozenset({
     "shift", "unshift", "includes", "indexOf", "toString", "valueOf",
     "unwrap", "expect", "clone", "default", "new", "from", "into", "ok",
     "err", "some", "none", "collect", "iter", "next", "is_empty", "String", "Error",
+    "setdefault", "count", "index", "insert", "encode", "decode", "lower", "upper", "exists",
+    "send", "emit", "wait", "cancel", "result", "submit", "fetchone", "fetchall", "commit",
+    "rollback", "json",
 })
 
 
@@ -170,6 +173,7 @@ def _resolve_target(
     file_meta: dict[str, tuple[str, str, set[str]]],
     kinds: frozenset[str] | None = None,
     global_fallback: bool = True,
+    strict_imports: bool = False,
 ) -> SymbolNode | None:
     """Resolve a raw or class-qualified (`Owner.method`) callee name to a SymbolNode.
 
@@ -233,8 +237,13 @@ def _resolve_target(
         candidates = [c for c in candidates if c.kind in kinds]
     if not candidates:
         return None
+    strict = strict_imports or not global_fallback
+    if strict and callee_name in _AMBIGUOUS_GLOBAL_NAMES:
+        return None  # `client.get()`, `d.pop()`: far more likely dict/HTTP/library calls
 
-    # 2. Imported module/file/package hint match (scored by matching path segments)
+    # 2. Imported module/file/package hint match (scored by matching path segments).
+    # In strict mode only an explicitly imported module counts, not "any file in an
+    # imported package" (`import flask` must not bind `x.get()` to flask/ctx.py).
     if caller_import_paths:
         best_score = 0
         best_candidate: SymbolNode | None = None
@@ -248,7 +257,7 @@ def _resolve_target(
                     if score > best_score:
                         best_score = score
                         best_candidate = c
-                elif parent_dir and parent_dir == parts[-1]:
+                elif not strict and parent_dir and parent_dir == parts[-1]:
                     score = sum(1 for p in parts if p in c_parts)
                     if score > best_score:
                         best_score = score
@@ -280,8 +289,17 @@ def _resolve_module_member(
         for c in by_name.get(name, ())
         if c.parent is None and c.kind in _BARE_KINDS and file_meta[c.file][0] == module
     ]
-    if len(cands) <= 1:
-        return cands[0] if cands else None
+    if not cands:
+        # Package re-exports: `flask.make_response` is defined in flask/helpers.py and
+        # re-exported from flask/__init__.py. Accept a unique top-level match inside the package.
+        in_pkg = [
+            c
+            for c in by_name.get(name, ())
+            if c.parent is None and c.kind in _BARE_KINDS and module in file_meta[c.file][2]
+        ]
+        return in_pkg[0] if len(in_pkg) == 1 else None
+    if len(cands) == 1:
+        return cands[0]
     best: SymbolNode | None = None
     best_score = -1
     for c in cands:
@@ -382,13 +400,17 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
         split = parsed.split_calls
 
         def resolve(
-            name: str, caller_node: SymbolNode | None, kinds: frozenset[str] | None, global_fallback: bool = True
+            name: str,
+            caller_node: SymbolNode | None,
+            kinds: frozenset[str] | None,
+            global_fallback: bool = True,
+            strict_imports: bool = False,
         ) -> SymbolNode | None:
-            key = (rel_posix, caller_node.id if caller_node else None, name, kinds, global_fallback)
+            key = (rel_posix, caller_node.id if caller_node else None, name, kinds, global_fallback, strict_imports)
             if key not in resolve_cache:
                 resolve_cache[key] = _resolve_target(
                     name, caller_node, rel_posix, import_paths, by_file_and_name, by_name, file_meta,
-                    kinds, global_fallback,
+                    kinds, global_fallback, strict_imports,
                 )
             return resolve_cache[key]
 
@@ -432,16 +454,16 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
         # self.x() may hit an inherited method defined elsewhere; obj.x() on an untyped
         # receiver only matches methods in this file or in files it imports.
         member_names: set[str] = set()
-        for calls, allow_global in (
-            (parsed.self_calls, True),
-            (parsed.chain_calls, True),
-            (parsed.attr_calls, False),
+        for calls, allow_global, strict in (
+            (parsed.self_calls, True, False),
+            (parsed.chain_calls, True, True),
+            (parsed.attr_calls, False, True),
         ):
             for caller_id, methods in calls.items():
                 caller_node = node_map.get(caller_id)
                 for meth in methods:
                     member_names.add(meth)
-                    add_edge(caller_id, resolve(meth, caller_node, _MEMBER_KINDS, allow_global))
+                    add_edge(caller_id, resolve(meth, caller_node, _MEMBER_KINDS, allow_global, strict))
 
         for caller_id, pairs in parsed.module_calls.items():
             for module, name in pairs:
@@ -450,10 +472,17 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
         # Non-call references keep symbols out of the dead-code list without adding call edges.
         referenced: set[str] = set()
         for name in parsed.refs:
-            if name in by_name:
-                target = resolve(parsed.aliases.get(name, name), None, _BARE_KINDS)
-                if target:
-                    referenced.add(target.id)
+            if name not in by_name:
+                continue
+            real = parsed.aliases.get(name, name)
+            local = [m for m in by_file_and_name.get((rel_posix, real), ()) if m.kind in _BARE_KINDS]
+            if local:
+                # Several same-named local helpers (`decorator`, `wrapper`): keep them all alive.
+                referenced.update(m.id for m in local)
+                continue
+            target = resolve(real, None, _BARE_KINDS)
+            if target:
+                referenced.add(target.id)
         # Dead-code stays conservative: any `x.name()` keeps every method called `name` alive
         # (subclass overrides, duck typing, objects we could not type), without adding edges.
         for name in member_names | parsed.self_refs:

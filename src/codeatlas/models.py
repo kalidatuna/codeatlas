@@ -180,9 +180,15 @@ class CodeGraph:
         import html
         import json
 
+        from pathlib import Path
+
         st = self.stats()
-        data_json = json.dumps(self.to_dict()).replace("</", "<\\/")
-        root_esc = html.escape(self.root)
+        # Reports get shared: show the folder name, never the local absolute path.
+        display_root = Path(self.root).name or self.root
+        data = self.to_dict()
+        data["root"] = display_root
+        data_json = json.dumps(data).replace("</", "<\\/")
+        root_esc = html.escape(display_root)
         return f"""<!doctype html>
 <html lang="en">
 <head>

@@ -38,6 +38,8 @@ treesitter = ["tree-sitter>=0.23", "tree-sitter-language-pack>=0.4"]
 
 [project.scripts]
 codeatlas = "codeatlas.cli:main"
+# Same CLI under the package name so `uvx codeatlas-viz serve .` works without --from.
+codeatlas-viz = "codeatlas.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

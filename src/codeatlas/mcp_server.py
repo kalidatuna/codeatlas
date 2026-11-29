@@ -9,10 +9,12 @@ from typing import Any, TextIO
 
 from . import __version__
 from .analysis import (
+    compare_graphs,
     compute_impact,
     evaluate_check,
     load_config,
     resolve_symbols,
+    scan_git_ref,
     shortest_path,
     validate_git_ref,
 )
@@ -98,6 +100,38 @@ def _tool_definitions() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "check_changes",
+            "description": (
+                "Verify your edits before finishing: compares the working tree with a git ref and reports NEW "
+                "circular dependencies, NEW boundary-rule violations (.codeatlas.toml), health delta and blast radius."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {"base": {"type": "string", "default": "HEAD", "description": "Git ref to compare with"}},
+            },
+        },
+        {
+            "name": "get_symbol",
+            "description": "Get a symbol's source code plus its direct callers and callees in one call (saves opening files).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string", "description": "Symbol id (file::Class.method) or name"},
+                    "max_lines": {"type": "integer", "default": 200},
+                },
+                "required": ["symbol"],
+            },
+        },
+        {
+            "name": "get_file_outline",
+            "description": "List the classes, functions and methods defined in a file with line ranges and fan-in/out.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"file": {"type": "string", "description": "Repository-relative file path"}},
+                "required": ["file"],
+            },
+        },
+        {
             "name": "rescan",
             "description": "Rescan the repository from disk to refresh the call graph after edits.",
             "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -111,6 +145,26 @@ class CodeAtlasMCPServer:
     def __init__(self, root: Path, graph: CodeGraph | None = None) -> None:
         self.root = root.resolve()
         self.graph = graph if graph is not None else scan_directory(self.root)
+        self._fingerprint = self._compute_fingerprint()
+
+    def _compute_fingerprint(self) -> tuple[int, float]:
+        """Cheap change detector: number of scanned files and their newest mtime."""
+        base = Path(self.graph.root)
+        newest = 0.0
+        count = 0
+        for f in self.graph.files:
+            try:
+                newest = max(newest, (base / f.path).stat().st_mtime)
+                count += 1
+            except OSError:
+                count -= 1  # deleted file: forces a fingerprint change
+        return count, newest
+
+    def _refresh_if_stale(self) -> None:
+        """Agents edit code between tool calls; rescan when a scanned file changed."""
+        if self._compute_fingerprint() != self._fingerprint:
+            self.graph = scan_directory(self.root)
+            self._fingerprint = self._compute_fingerprint()
 
     def _neighbors(self, query: str, direction: str) -> dict[str, Any]:
         matches = resolve_symbols(self.graph, query)
@@ -143,11 +197,96 @@ class CodeAtlasMCPServer:
             })
         return {"found": True, "results": results}
 
+    def _symbol_detail(self, query: str, max_lines: int) -> dict[str, Any]:
+        matches = resolve_symbols(self.graph, query)
+        if not matches:
+            return {"found": False, "error": f"Symbol not found: {query}"}
+        sym = matches[0]
+        neighbors_in = self._neighbors(sym.id, "in")["results"][0]["callers"]
+        neighbors_out = self._neighbors(sym.id, "out")["results"][0]["callees"]
+        source = ""
+        truncated = False
+        path = (Path(self.graph.root) / sym.file).resolve()
+        try:
+            path.relative_to(Path(self.graph.root).resolve())
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            body = lines[sym.start_line - 1 : sym.end_line]
+            limit = max(1, min(2000, max_lines))
+            truncated = len(body) > limit
+            source = "\n".join(body[:limit])
+        except (OSError, ValueError):
+            source = ""
+        return {
+            "found": True,
+            "id": sym.id,
+            "kind": sym.kind,
+            "file": sym.file,
+            "lines": [sym.start_line, sym.end_line],
+            "doc": sym.docstring,
+            "source": source,
+            "truncated": truncated,
+            "callers": neighbors_in,
+            "callees": neighbors_out,
+            "other_matches": [m.id for m in matches[1:10]],
+        }
+
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Execute an MCP tool and return structured payload."""
         if name == "rescan":
             self.graph = scan_directory(self.root)
+            self._fingerprint = self._compute_fingerprint()
             return {"rescanned": True, "stats": self.graph.stats()}
+
+        self._refresh_if_stale()
+
+        if name == "check_changes":
+            base = validate_git_ref(str(arguments.get("base") or "HEAD"))
+            cfg = load_config(self.root)
+            base_graph = scan_git_ref(self.root, base)
+            diff = compare_graphs(base_graph, self.graph, config=cfg, base_label=base)
+            impact = compute_impact(self.graph, git_ref=base, use_git=True)
+            return {
+                "base": base,
+                "ok": not diff["new_cycles"] and not diff["new_rule_violations"] and diff["health_delta"] >= 0,
+                "health": {"before": diff["base_stats"]["health_score"], "after": diff["head_stats"]["health_score"]},
+                "new_cycles": diff["new_cycles"],
+                "new_rule_violations": [v["message"] for v in diff["new_rule_violations"]],
+                "added_symbols": diff["added_symbols"],
+                "removed_symbols": diff["removed_symbols"],
+                "blast_radius": {
+                    "changed_files": impact["changed_files"],
+                    "impacted_symbols": [s["id"] for s in impact["impacted_symbols"][:30]],
+                    "affected_tests": [t["id"] for t in impact["affected_tests"][:30]],
+                },
+            }
+
+        if name == "get_symbol":
+            return self._symbol_detail(str(arguments.get("symbol", "")), int(arguments.get("max_lines") or 200))
+
+        if name == "get_file_outline":
+            rel = str(arguments.get("file", "")).strip().replace("\\", "/")
+            while rel.startswith("./"):
+                rel = rel[2:]
+            syms = sorted((n for n in self.graph.nodes if n.file == rel), key=lambda n: n.start_line)
+            if not syms and not any(f.path == rel for f in self.graph.files):
+                return {"found": False, "error": f"File not in scanned graph: {rel}"}
+            return {
+                "found": True,
+                "file": rel,
+                "symbols": [
+                    {
+                        "id": n.id,
+                        "name": n.name,
+                        "kind": n.kind,
+                        "parent": n.parent,
+                        "lines": [n.start_line, n.end_line],
+                        "fan_in": n.fan_in,
+                        "fan_out": n.fan_out,
+                        "doc": n.docstring,
+                    }
+                    for n in syms
+                ],
+            }
 
         if name == "get_overview":
             return {"root": self.graph.root, "stats": self.graph.stats(), "cycles": self.graph.cycles}

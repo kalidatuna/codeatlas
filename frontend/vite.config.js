@@ -3,6 +3,8 @@ import { svelte } from '@sveltejs/vite-plugin-svelte';
 
 export default defineConfig({
   plugins: [svelte()],
+  // Relative asset URLs so exported static sites work from any sub-path (GitHub Pages).
+  base: './',
   build: {
     outDir: '../src/codeatlas/web',
     emptyOutDir: true,

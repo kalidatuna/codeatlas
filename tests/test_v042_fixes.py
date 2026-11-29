@@ -276,3 +276,90 @@ def test_toml_fallback_keeps_hash_inside_strings() -> None:
 
     data = _parse_toml_fallback('[[rules]]\nfrom = "src/#gen/*"  # generated\nforbid = "db/*"\n')
     assert data["rules"][0] == {"from": "src/#gen/*", "forbid": "db/*"}
+
+
+# --- v0.5.0 features -------------------------------------------------------------------
+
+
+def test_export_site_is_static_and_hides_local_path(tmp_path: Path) -> None:
+    import json as _json
+
+    repo = _git_repo(tmp_path)
+    out = tmp_path / "site"
+    assert main(["export", str(repo), "--format", "site", "-o", str(out), "--title", "demo",
+                 "--source-url", "https://github.com/o/r/blob/main"]) == 0
+    html = (out / "index.html").read_text(encoding="utf-8")
+    assert 'name="codeatlas-static"' in html and './assets/' in html
+    data = _json.loads((out / "graph.json").read_text(encoding="utf-8"))
+    assert data["root"] == "demo" and str(tmp_path) not in (out / "graph.json").read_text(encoding="utf-8")
+    assert data["site"]["source_url"] == "https://github.com/o/r/blob/main"
+    assert not (out / "sources.json").exists()
+
+    assert main(["export", str(repo), "--format", "site", "-o", str(out), "--embed-source"]) == 0
+    sources = _json.loads((out / "sources.json").read_text(encoding="utf-8"))
+    assert "m.py" in sources and "def a" in sources["m.py"]
+    assert main(["export", str(repo), "--format", "site", "-o", str(out), "--source-url", "javascript:x"]) == 1
+    assert main(["export", str(repo), "--format", "site"]) == 1
+
+
+def test_html_report_does_not_leak_absolute_path(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    html = scan_directory(repo).to_html()
+    assert str(tmp_path) not in html
+
+
+def test_badge_export(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    out = tmp_path / "badge.svg"
+    assert main(["export", str(repo), "--format", "badge", "-o", str(out)]) == 0
+    svg = out.read_text(encoding="utf-8")
+    assert svg.startswith("<svg") and "architecture" in svg and "/100" in svg
+
+
+def test_mcp_symbol_outline_check_changes_and_auto_refresh(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    (repo / "m.py").write_text("def a():\n    return b()\n\ndef b():\n    return a()\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "c2"], cwd=repo, check=True)
+    server = CodeAtlasMCPServer(repo)
+
+    sym = server.call_tool("get_symbol", {"symbol": "a"})
+    assert sym["found"] and "return b()" in sym["source"]
+    assert [c["name"] for c in sym["callers"]] == ["b"]
+
+    outline = server.call_tool("get_file_outline", {"file": "./m.py"})
+    assert [s["name"] for s in outline["symbols"]] == ["a", "b"]
+
+    # Agent edits code: introduce c() and a new cycle b <-> c; next call sees it without rescan
+    import os as _os
+    import time as _time
+
+    (repo / "m.py").write_text(
+        "def a():\n    return 1\n\ndef b():\n    return c()\n\ndef c():\n    return b()\n", encoding="utf-8"
+    )
+    future = _time.time() + 5
+    _os.utime(repo / "m.py", (future, future))
+    res = server.call_tool("check_changes", {"base": "HEAD"})
+    assert any(set(c) == {"m.py::b", "m.py::c"} for c in res["new_cycles"])
+    assert res["ok"] is False
+    assert "m.py::c" in res["added_symbols"]
+    assert "m.py" in res["blast_radius"]["changed_files"]
+
+    tools = server.handle_message({"jsonrpc": "2.0", "id": 9, "method": "tools/list"})
+    names = {t["name"] for t in tools["result"]["tools"]}
+    assert {"check_changes", "get_symbol", "get_file_outline"} <= names
+
+
+def test_untyped_member_calls_ignore_package_wide_and_generic_matches(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "flask").mkdir(parents=True)
+    (repo / "flask" / "__init__.py").write_text("from .helpers import make_response as make_response\n", encoding="utf-8")
+    (repo / "flask" / "helpers.py").write_text("def make_response():\n    return 1\n", encoding="utf-8")
+    (repo / "flask" / "ctx.py").write_text("class G:\n    def get(self, k):\n        return k\n", encoding="utf-8")
+    (repo / "test_app.py").write_text(
+        "import flask\n\ndef test_it(client):\n    client.get('/')\n    flask.make_response()\n",
+        encoding="utf-8",
+    )
+    edges = _edges(scan_directory(repo))
+    assert ("test_app.py::test_it", "flask/ctx.py::G.get") not in edges
+    assert ("test_app.py::test_it", "flask/helpers.py::make_response") in edges

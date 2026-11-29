@@ -28,6 +28,7 @@ from .analysis import (
 from .mcp_server import serve_mcp_stdio
 from .scanner import scan_directory
 from .server import serve_graph
+from .site import export_site, render_badge
 
 
 def _print_summary(root: Path) -> int:
@@ -63,10 +64,33 @@ def _print_summary(root: Path) -> int:
     return 0
 
 
-def _handle_export(root: Path, fmt: str, output: str | None) -> int:
+def _handle_export(
+    root: Path,
+    fmt: str,
+    output: str | None,
+    *,
+    title: str | None = None,
+    source_url: str | None = None,
+    embed_source: bool = False,
+) -> int:
     normalized = {"md": "markdown", "mmd": "mermaid"}.get(fmt, fmt)
     graph = scan_directory(root)
-    if normalized == "mermaid":
+    if normalized == "site":
+        if not output:
+            print("Error: --format site needs an output directory: -o site/", file=sys.stderr)
+            return 1
+        try:
+            meta = export_site(graph, Path(output), title=title, source_url=source_url, embed_source=embed_source)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        print(f"Exported interactive site '{meta['title']}' to {output}/ (open index.html via any static host)")
+        if not embed_source and not source_url:
+            print("Tip: add --source-url https://github.com/<org>/<repo>/blob/<ref> or --embed-source for code previews.")
+        return 0
+    if normalized == "badge":
+        rendered = render_badge(graph.stats()["health_score"])
+    elif normalized == "mermaid":
         rendered = graph.to_mermaid()
     elif normalized == "html":
         rendered = graph.to_html()
@@ -105,11 +129,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument("path", nargs="?", default=".", help="Target repository path (default: .)")
     p_export.add_argument(
         "--format",
-        choices=("json", "mermaid", "mmd", "html", "markdown", "md"),
+        choices=("json", "mermaid", "mmd", "html", "markdown", "md", "site", "badge"),
         default="json",
-        help="Output format",
+        help="Output format (site = interactive static site for GitHub Pages, badge = SVG health badge)",
     )
     p_export.add_argument("-o", "--output", default=None, help="Output file path (prints to stdout if omitted)")
+    p_export.add_argument("--title", default=None, help="Site title (default: repository folder name)")
+    p_export.add_argument(
+        "--source-url",
+        default=None,
+        help="Link code previews to a hosted repo, e.g. https://github.com/org/repo/blob/main",
+    )
+    p_export.add_argument(
+        "--embed-source", action="store_true", help="Include source files in the site for offline code previews"
+    )
 
     p_impact = sub.add_parser("impact", help="Compute reverse-caller blast radius from git diff, files, or symbols.")
     p_impact.add_argument("path", nargs="?", default=".", help="Target repository path (default: .)")
@@ -168,7 +201,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "scan":
         return _print_summary(target)
     if args.command == "export":
-        return _handle_export(target, args.format, args.output)
+        return _handle_export(
+            target,
+            args.format,
+            args.output,
+            title=args.title,
+            source_url=args.source_url,
+            embed_source=args.embed_source,
+        )
     if args.command == "impact":
         if args.git_ref:
             try:
