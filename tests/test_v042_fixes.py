@@ -495,3 +495,59 @@ def test_mcp_initialize_does_not_scan(tmp_path: Path, monkeypatch) -> None:
     assert calls == []
     server.call_tool("get_overview", {})
     assert len(calls) == 1
+
+
+# --- cross-platform -----------------------------------------------------------------
+
+
+def test_crlf_sources_parse_like_lf(tmp_path: Path) -> None:
+    lf = tmp_path / "lf"
+    crlf = tmp_path / "crlf"
+    files = {
+        "a.py": "def helper():\n    return 1\n\ndef main():\n    return helper()\n",
+        "b.js": "function x() {\n  return y();\n}\nfunction y() {\n  return `${1}`;\n}\n",
+        "c.go": "package main\nfunc A() { B() }\nfunc B() {}\n",
+    }
+    for root, nl in ((lf, "\n"), (crlf, "\r\n")):
+        root.mkdir()
+        for name, code in files.items():
+            (root / name).write_bytes(code.replace("\n", nl).encode("utf-8"))
+    g1, g2 = scan_directory(lf), scan_directory(crlf)
+    assert _edges(g1) == _edges(g2) and len(_edges(g1)) == 3
+    assert [(n.id, n.start_line, n.end_line) for n in g1.nodes] == [(n.id, n.start_line, n.end_line) for n in g2.nodes]
+
+
+def test_symlinked_repo_root_and_windows_style_paths(tmp_path: Path) -> None:
+    import os
+
+    real = tmp_path / "real"
+    (real / "pkg").mkdir(parents=True)
+    (real / "pkg" / "mod.py").write_text("def f():\n    pass\n\ndef g():\n    f()\n", encoding="utf-8")
+    link = tmp_path / "link"
+    try:
+        os.symlink(real, link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not available")
+    graph = scan_directory(link)
+    assert [f.path for f in graph.files] == ["pkg/mod.py"]
+    for spec in ("pkg\\mod.py", str(link / "pkg" / "mod.py"), str(real / "pkg" / "mod.py")):
+        impact = compute_impact(graph, changed_files=[spec], use_git=False)
+        assert impact["changed_files"] == ["pkg/mod.py"], spec
+
+
+def test_cli_markdown_survives_legacy_console_encoding(tmp_path: Path) -> None:
+    import os
+    import subprocess as sp
+    import sys
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "m.py").write_text("def a():\n    b()\n\ndef b():\n    a()\n", encoding="utf-8")
+    env = dict(os.environ, PYTHONIOENCODING="cp1252")
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+    proc = sp.run(
+        [sys.executable, "-m", "codeatlas", "export", str(repo), "--format", "markdown"],
+        env=env, capture_output=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+    assert "↔" in proc.stdout.decode("utf-8")

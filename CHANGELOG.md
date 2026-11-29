@@ -12,6 +12,10 @@
 - Clicks respond in ~0.1–0.4 s instead of 0.8–2 s (nodes are ranked once per view instead of re-sorted per click).
 - Static sites store edges by index: Django's graph.json 26 MB → 15 MB (1.4 MB gzipped).
 
+**Linux, macOS and Windows**
+- CLI output never crashes on legacy Windows consoles (cp1252): redirected output is UTF-8, consoles replace characters they cannot show. Previously `export --format markdown` failed on `↔`.
+- Tests for CRLF sources, symlinked project roots (macOS `/tmp`) and Windows-style paths; PyPI classifiers list all three OSes and Python 3.10–3.14.
+
 **Safety and robustness**
 - `export --format site` refuses to write into a non-empty folder it did not create (protects e.g. an existing `assets/`).
 - CLI shows a scanning notice with file count and duration on interactive terminals.

@@ -60,6 +60,16 @@ codeatlas init                   # write .codeatlas.toml: today's baseline + sug
 codeatlas check . --baseline origin/main   # CI gate: fail only on NEW cycles / rule violations
 ```
 
+Works the same on **Linux, macOS and Windows** (Python 3.10+, nothing to compile, no system libraries):
+
+| OS | Easiest | Alternative |
+|---|---|---|
+| Linux | `uvx codeatlas-viz serve .` | `pipx install codeatlas-viz` |
+| macOS | `uvx codeatlas-viz serve .` (`brew install uv`) | `pipx install codeatlas-viz` |
+| Windows | `uvx codeatlas-viz serve .` (`winget install astral-sh.uv`) | `py -m pip install codeatlas-viz` |
+
+Windows paths (`src\app.py`), CRLF line endings, symlinked project folders and legacy console encodings are covered by the test suite. `codeatlas diff`, `--baseline` and `impact` need `git` on the PATH; everything else works without it.
+
 Languages: Python (full `ast`), JavaScript, TypeScript and Svelte (structural parser, optional Tree-sitter), Go, Rust, Java, C and C++ (structural parser, optional Tree-sitter: `pip install "codeatlas-viz[treesitter]"`).
 
 ## Built for big codebases too

@@ -216,7 +216,28 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_output() -> None:
+    """Never crash on characters the console cannot show (Windows cp1252 consoles).
+
+    Redirected output (`codeatlas export --format markdown > report.md`, CI logs) is written
+    as UTF-8 so reports keep their arrows and dashes; an interactive console keeps its own
+    encoding and replaces anything it cannot display.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            if stream.isatty():
+                reconfigure(errors="replace")
+            else:
+                reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_output()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     known_cmds = {"scan", "serve", "export", "impact", "check", "diff", "mcp", "init"}
     if raw_argv and not raw_argv[0].startswith("-") and raw_argv[0] not in known_cmds:
