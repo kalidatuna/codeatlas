@@ -86,7 +86,7 @@ def _is_ignored(rel_posix: str, name: str, compiled_patterns: list[re.Pattern[st
     return False
 
 
-def _find_cycles(nodes: list[SymbolNode], edges: list[CallEdge], limit: int = 25) -> list[list[str]]:
+def _find_cycles(nodes: list[SymbolNode], edges: list[CallEdge], limit: int | None = None) -> list[list[str]]:
     """Find strongly connected components of size >= 2 using iterative Tarjan's algorithm."""
     adj: dict[str, list[str]] = defaultdict(list)
     for e in edges:
@@ -103,7 +103,7 @@ def _find_cycles(nodes: list[SymbolNode], edges: list[CallEdge], limit: int = 25
     for root_node in nodes:
         if root_node.id in indices:
             continue
-        if len(sccs) >= limit:
+        if limit is not None and len(sccs) >= limit:
             break
 
         # Call stack entries: [node_id, neighbor_iterator_index]
@@ -147,10 +147,10 @@ def _find_cycles(nodes: list[SymbolNode], edges: list[CallEdge], limit: int = 25
                             break
                     if len(component) >= 2:
                         sccs.append(list(reversed(component)))
-                        if len(sccs) >= limit:
+                        if limit is not None and len(sccs) >= limit:
                             return sccs
 
-    return sccs[:limit]
+    return sccs if limit is None else sccs[:limit]
 
 
 def _build_import_paths(imports: list[str]) -> list[list[str]]:
@@ -168,8 +168,16 @@ def _resolve_target(
     by_file_and_name: dict[tuple[str, str], list[SymbolNode]],
     by_name: dict[str, list[SymbolNode]],
     file_meta: dict[str, tuple[str, str, set[str]]],
+    kinds: frozenset[str] | None = None,
+    global_fallback: bool = True,
 ) -> SymbolNode | None:
-    """Resolve a raw or class-qualified (`Owner.method`) callee name to a SymbolNode."""
+    """Resolve a raw or class-qualified (`Owner.method`) callee name to a SymbolNode.
+
+    `kinds` restricts unqualified fallback matches: a bare `name()` call cannot invoke a
+    method, and `obj.name()` cannot invoke a plain function. With `global_fallback=False`
+    a name is only matched in the same file or an imported file, never as "the only symbol
+    with this name in the repo" (an untyped `session.post()` is usually a library call).
+    """
     if "." in callee_name:
         owner, meth = callee_name.rsplit(".", 1)
         owner_matches = [c for c in by_name.get(meth, ()) if c.parent == owner]
@@ -199,11 +207,21 @@ def _resolve_target(
                     return best_candidate
             if len(owner_matches) == 1:
                 return owner_matches[0]
+        elif kinds is not None and not any(c.kind == "class" for c in by_name.get(owner, ())):
+            # Typed receiver whose class is not in this repo (Path, Session, list...): external call.
+            return None
         callee_name = meth
 
     # 1. Same-file symbol (prefer same-class method if caller is inside a class)
     local_matches = by_file_and_name.get((caller_file, callee_name))
+    if local_matches and kinds is not None:
+        local_matches = [m for m in local_matches if m.kind in kinds]
     if local_matches:
+        if caller_node:
+            # A nested helper defined inside the caller shadows same-named helpers elsewhere.
+            for m in local_matches:
+                if m.id.startswith(caller_node.id + "."):
+                    return m
         if caller_node and caller_node.parent:
             for m in local_matches:
                 if m.parent == caller_node.parent:
@@ -211,6 +229,8 @@ def _resolve_target(
         return local_matches[0]
 
     candidates = by_name.get(callee_name)
+    if candidates and kinds is not None:
+        candidates = [c for c in candidates if c.kind in kinds]
     if not candidates:
         return None
 
@@ -237,10 +257,39 @@ def _resolve_target(
             return best_candidate
 
     # 3. Unique symbol in codebase (skip overly generic names)
-    if len(candidates) == 1 and callee_name not in _AMBIGUOUS_GLOBAL_NAMES:
+    if global_fallback and len(candidates) == 1 and callee_name not in _AMBIGUOUS_GLOBAL_NAMES:
         return candidates[0]
 
     return None
+
+
+_BARE_KINDS = frozenset({"function", "class"})
+_MEMBER_KINDS = frozenset({"method"})
+
+
+def _resolve_module_member(
+    module: str,
+    name: str,
+    caller_import_paths: list[list[str]],
+    by_name: dict[str, list[SymbolNode]],
+    file_meta: dict[str, tuple[str, str, set[str]]],
+) -> SymbolNode | None:
+    """Resolve `module.name` to a top-level function/class defined in a file called `module`."""
+    cands = [
+        c
+        for c in by_name.get(name, ())
+        if c.parent is None and c.kind in _BARE_KINDS and file_meta[c.file][0] == module
+    ]
+    if len(cands) <= 1:
+        return cands[0] if cands else None
+    best: SymbolNode | None = None
+    best_score = -1
+    for c in cands:
+        c_parts = file_meta[c.file][2]
+        score = max((sum(1 for p in parts if p in c_parts) for parts in caller_import_paths if module in parts), default=0)
+        if score > best_score:
+            best, best_score = c, score
+    return best
 
 
 def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None) -> CodeGraph:
@@ -326,37 +375,46 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
             file_meta[node.file] = (stem, parent_dir, set(c_path.with_suffix("").parts))
 
     edge_counts: Counter[tuple[str, str]] = Counter()
-    resolve_cache: dict[tuple[str, str | None, str], SymbolNode | None] = {}
+    resolve_cache: dict[tuple, SymbolNode | None] = {}
+
     for rel_posix, parsed in parsed_files:
         import_paths = _build_import_paths(parsed.imports)
+        split = parsed.split_calls
+
+        def resolve(
+            name: str, caller_node: SymbolNode | None, kinds: frozenset[str] | None, global_fallback: bool = True
+        ) -> SymbolNode | None:
+            key = (rel_posix, caller_node.id if caller_node else None, name, kinds, global_fallback)
+            if key not in resolve_cache:
+                resolve_cache[key] = _resolve_target(
+                    name, caller_node, rel_posix, import_paths, by_file_and_name, by_name, file_meta,
+                    kinds, global_fallback,
+                )
+            return resolve_cache[key]
+
+        def module_member(module: str, name: str) -> SymbolNode | None:
+            key = ("<module>", rel_posix, module, name)
+            if key not in resolve_cache:
+                resolve_cache[key] = _resolve_module_member(module, name, import_paths, by_name, file_meta)
+            return resolve_cache[key]
+
+        def add_edge(caller_id: str, target: SymbolNode | None) -> None:
+            if target and target.id != caller_id:
+                edge_counts[(caller_id, target.id)] += 1
+
         consumed_per_caller: dict[str, Counter[str]] = defaultdict(Counter)
         for caller_id, qcallees in parsed.qualified_calls.items():
             caller_node = node_map.get(caller_id)
-            caller_parent = caller_node.parent if caller_node else None
             for raw_owner, raw_meth in qcallees:
                 resolved_owner = parsed.aliases.get(raw_owner, raw_owner)
-                callee_name = f"{resolved_owner}.{raw_meth}"
-                cache_key = (rel_posix, caller_parent, callee_name)
-                if cache_key in resolve_cache:
-                    target = resolve_cache[cache_key]
-                else:
-                    target = _resolve_target(
-                        callee_name,
-                        caller_node,
-                        rel_posix,
-                        import_paths,
-                        by_file_and_name,
-                        by_name,
-                        file_meta,
-                    )
-                    resolve_cache[cache_key] = target
-                consumed_per_caller[caller_id][raw_meth] += 1
-                if target and target.id != caller_id:
-                    edge_counts[(caller_id, target.id)] += 1
+                add_edge(caller_id, resolve(f"{resolved_owner}.{raw_meth}", caller_node, _MEMBER_KINDS if split else None))
+                if not split:
+                    # Legacy analyzers also list the method name in raw_calls; skip that duplicate.
+                    consumed_per_caller[caller_id][raw_meth] += 1
 
+        bare_kinds = _BARE_KINDS if split else None
         for caller_id, callees in parsed.raw_calls.items():
             caller_node = node_map.get(caller_id)
-            caller_parent = caller_node.parent if caller_node else None
             skip_counts = consumed_per_caller.get(caller_id)
             for raw_callee in callees:
                 if skip_counts and skip_counts[raw_callee] > 0:
@@ -366,22 +424,53 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
                     callee_name = raw_callee
                 else:
                     callee_name = parsed.aliases.get(raw_callee, raw_callee)
-                cache_key = (rel_posix, caller_parent, callee_name)
-                if cache_key in resolve_cache:
-                    target = resolve_cache[cache_key]
-                else:
-                    target = _resolve_target(
-                        callee_name,
-                        caller_node,
-                        rel_posix,
-                        import_paths,
-                        by_file_and_name,
-                        by_name,
-                        file_meta,
-                    )
-                    resolve_cache[cache_key] = target
-                if target and target.id != caller_id:
-                    edge_counts[(caller_id, target.id)] += 1
+                add_edge(caller_id, resolve(callee_name, caller_node, bare_kinds))
+
+        if not split:
+            continue
+
+        # self.x() may hit an inherited method defined elsewhere; obj.x() on an untyped
+        # receiver only matches methods in this file or in files it imports.
+        member_names: set[str] = set()
+        for calls, allow_global in (
+            (parsed.self_calls, True),
+            (parsed.chain_calls, True),
+            (parsed.attr_calls, False),
+        ):
+            for caller_id, methods in calls.items():
+                caller_node = node_map.get(caller_id)
+                for meth in methods:
+                    member_names.add(meth)
+                    add_edge(caller_id, resolve(meth, caller_node, _MEMBER_KINDS, allow_global))
+
+        for caller_id, pairs in parsed.module_calls.items():
+            for module, name in pairs:
+                add_edge(caller_id, module_member(module, name))
+
+        # Non-call references keep symbols out of the dead-code list without adding call edges.
+        referenced: set[str] = set()
+        for name in parsed.refs:
+            if name in by_name:
+                target = resolve(parsed.aliases.get(name, name), None, _BARE_KINDS)
+                if target:
+                    referenced.add(target.id)
+        # Dead-code stays conservative: any `x.name()` keeps every method called `name` alive
+        # (subclass overrides, duck typing, objects we could not type), without adding edges.
+        for name in member_names | parsed.self_refs:
+            for cand in by_name.get(name, ()):
+                if cand.kind == "method":
+                    referenced.add(cand.id)
+        for name in parsed.self_refs:
+            if name in by_name:
+                target = resolve(name, None, _MEMBER_KINDS)
+                if target:
+                    referenced.add(target.id)
+        for module, name in parsed.module_refs:
+            target = module_member(module, name)
+            if target:
+                referenced.add(target.id)
+        for nid in referenced:
+            node_map[nid].ref_count += 1
 
     edges: list[CallEdge] = []
     file_edge_counts: Counter[tuple[str, str]] = Counter()

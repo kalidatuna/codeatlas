@@ -21,6 +21,13 @@ class SymbolNode:
     parent: str | None = None
     fan_in: int = 0
     fan_out: int = 0
+    # Non-call references (callbacks, decorators, module-level calls, dunder/test hooks).
+    ref_count: int = 0
+
+    @property
+    def is_unreferenced(self) -> bool:
+        """True for callables nothing calls or references (dead-code candidates)."""
+        return self.kind != "class" and self.fan_in == 0 and self.ref_count == 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -69,9 +76,7 @@ class CodeGraph:
         for f in self.files:
             by_lang[f.language] = by_lang.get(f.language, 0) + 1
 
-        unreferenced = sum(
-            1 for n in self.nodes if n.kind != "class" and n.fan_in == 0
-        )
+        unreferenced = sum(1 for n in self.nodes if n.is_unreferenced)
         callable_count = max(sum(1 for n in self.nodes if n.kind != "class"), 1)
         cycle_penalty = min(40, len(self.cycles) * 8)
         dead_ratio = unreferenced / callable_count
@@ -266,7 +271,7 @@ class CodeGraph:
       `<tr><td>${{i + 1}}</td><td>${{esc(c.map(x => x.split('::').pop()).join(' ↔ '))}}</td></tr>`
     ).join('') || '<tr><td colspan="2">No circular dependencies</td></tr>';
 
-    const dead = DATA.nodes.filter(n => n.kind !== 'class' && n.fan_in === 0 && (!s || n.name.toLowerCase().includes(s) || n.file.toLowerCase().includes(s))).slice(0, 100);
+    const dead = DATA.nodes.filter(n => n.kind !== 'class' && n.fan_in === 0 && !n.ref_count && (!s || n.name.toLowerCase().includes(s) || n.file.toLowerCase().includes(s))).slice(0, 100);
     document.getElementById('dead').innerHTML = dead.map(n =>
       `<tr><td>${{esc(n.name)}}</td><td>${{esc(n.kind)}}</td><td>${{esc(n.file)}}</td></tr>`
     ).join('') || '<tr><td colspan="3">None</td></tr>';

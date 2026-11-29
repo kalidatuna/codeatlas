@@ -205,7 +205,7 @@ class CodeAtlasMCPServer:
                     "line": n.start_line,
                 }
                 for n in self.graph.nodes
-                if n.kind != "class" and n.fan_in == 0
+                if n.is_unreferenced
             ][:limit]
             cfg = load_config(self.root)
             chk = evaluate_check(self.graph, cfg)

@@ -96,3 +96,183 @@ def test_scanner_skips_custom_named_virtualenvs(tmp_path: Path) -> None:
     (repo / "app.py").write_text("def main():\n    pass\n", encoding="utf-8")
     graph = scan_directory(repo)
     assert [f.path for f in graph.files] == ["app.py"]
+
+
+def _edges(graph) -> set[tuple[str, str]]:
+    return {(e.source, e.target) for e in graph.edges}
+
+
+def test_bare_and_member_calls_resolve_to_the_right_kind(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "store.py").write_text(
+        "class Store:\n"
+        "    def list(self):\n"
+        "        return []\n"
+        "    def save(self):\n"
+        "        return self.list()\n"
+        "\n"
+        "def pick(items):\n"
+        "    return list(items)\n",
+        encoding="utf-8",
+    )
+    (repo / "web.py").write_text(
+        "import random\n"
+        "\n"
+        "def index(request):\n"
+        "    return 1\n"
+        "\n"
+        "def other(session):\n"
+        "    xs = [1, 2]\n"
+        "    session.post('/x')\n"
+        "    random.random()\n"
+        "    return xs.index(2)\n",
+        encoding="utf-8",
+    )
+    (repo / "fake.py").write_text(
+        "class FakeSession:\n    def post(self, url):\n        pass\n", encoding="utf-8"
+    )
+    graph = scan_directory(repo)
+    edges = _edges(graph)
+    # builtin list() is not the Store.list method; self.list() is
+    assert ("store.py::pick", "store.py::Store.list") not in edges
+    assert ("store.py::Store.save", "store.py::Store.list") in edges
+    # obj.index() / session.post() on untyped receivers are not project functions
+    assert ("web.py::other", "web.py::index") not in edges
+    assert ("web.py::other", "fake.py::FakeSession.post") not in edges
+    assert not graph.cycles
+
+
+def test_module_qualified_calls_resolve_to_that_module(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    (repo / "pkg" / "utils.py").write_text("def load():\n    return 1\n", encoding="utf-8")
+    (repo / "pkg" / "other.py").write_text("def load():\n    return 2\n", encoding="utf-8")
+    (repo / "app.py").write_text(
+        "from pkg import utils\nimport pkg.other as o\n\ndef run():\n    utils.load()\n    o.load()\n",
+        encoding="utf-8",
+    )
+    edges = _edges(scan_directory(repo))
+    assert ("app.py::run", "pkg/utils.py::load") in edges
+    assert ("app.py::run", "pkg/other.py::load") in edges
+
+
+def test_duplicate_python_definitions_share_one_symbol(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "m.py").write_text(
+        "class Box:\n"
+        "    @property\n"
+        "    def size(self):\n"
+        "        return 1\n"
+        "    @size.setter\n"
+        "    def size(self, v):\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    graph = scan_directory(repo)
+    ids = [n.id for n in graph.nodes]
+    assert len(ids) == len(set(ids))
+    size = next(n for n in graph.nodes if n.name == "size")
+    assert size.end_line == 7
+
+
+def test_dead_code_ignores_referenced_and_implicit_symbols(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "app.py").write_text(
+        "import threading\n"
+        "\n"
+        "def worker():\n    pass\n"
+        "\n"
+        "def main():\n    threading.Thread(target=worker).start()\n"
+        "\n"
+        "def unused():\n    pass\n"
+        "\n"
+        "class Base:\n"
+        "    def __init__(self):\n        self.hook()\n"
+        "    def hook(self):\n        pass\n"
+        "    def handler(self):\n        pass\n"
+        "    def wire(self, bus):\n        bus.on('x', self.handler)\n"
+        "\n"
+        "class Child(Base):\n"
+        "    def hook(self):\n        pass\n"
+        "\n"
+        "if __name__ == '__main__':\n    main()\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_app.py").write_text("def test_it():\n    assert True\n", encoding="utf-8")
+    graph = scan_directory(repo)
+    dead = {n.name for n in graph.nodes if n.is_unreferenced}
+    assert "unused" in dead
+    for alive in ("worker", "main", "__init__", "hook", "handler", "test_it"):
+        assert alive not in dead, alive
+    assert graph.to_dict()["nodes"][0].get("ref_count") is not None
+
+
+def test_nested_helpers_with_same_name_resolve_to_own_parent(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "m.py").write_text(
+        "def a():\n    def go():\n        pass\n    go()\n\n"
+        "def b():\n    def go():\n        pass\n    go()\n",
+        encoding="utf-8",
+    )
+    edges = _edges(scan_directory(repo))
+    assert ("m.py::a", "m.py::a.go") in edges
+    assert ("m.py::b", "m.py::b.go") in edges
+
+
+def test_js_regex_literal_with_brace_does_not_swallow_functions(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.js").write_text(
+        "function a() {\n"
+        "  const re = /\\{/;\n"
+        "  const half = total / 2 / 3;\n"
+        "  return re;\n"
+        "}\n"
+        "function b() { return a(); }\n",
+        encoding="utf-8",
+    )
+    graph = scan_directory(repo)
+    by_id = {n.id: n for n in graph.nodes}
+    assert set(by_id) == {"a.js::a", "a.js::b"}
+    assert by_id["a.js::a"].end_line == 5
+    assert _edges(graph) == {("a.js::b", "a.js::a")}
+    assert not graph.cycles
+
+
+def test_js_nested_function_calls_belong_to_the_nested_function(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.js").write_text(
+        "function outer() {\n"
+        "  function inner() { return helper(); }\n"
+        "  return inner;\n"
+        "}\n"
+        "function helper() { return 1; }\n"
+        "document.addEventListener('click', outer);\n",
+        encoding="utf-8",
+    )
+    graph = scan_directory(repo)
+    edges = _edges(graph)
+    assert ("a.js::outer.inner", "a.js::helper") in edges
+    assert ("a.js::outer", "a.js::helper") not in edges
+    dead = {n.name for n in graph.nodes if n.is_unreferenced}
+    assert "outer" not in dead and "inner" not in dead
+
+
+def test_cycle_count_is_not_capped(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    body = "".join(f"def a{i}():\n    b{i}()\n\ndef b{i}():\n    a{i}()\n\n" for i in range(30))
+    (repo / "m.py").write_text(body, encoding="utf-8")
+    assert scan_directory(repo).stats()["cycle_count"] == 30
+
+
+def test_toml_fallback_keeps_hash_inside_strings() -> None:
+    from codeatlas.analysis import _parse_toml_fallback
+
+    data = _parse_toml_fallback('[[rules]]\nfrom = "src/#gen/*"  # generated\nforbid = "db/*"\n')
+    assert data["rules"][0] == {"from": "src/#gen/*", "forbid": "db/*"}

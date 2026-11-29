@@ -35,9 +35,11 @@ def standalone():
     assert names["standalone"].kind == "function"
 
     assert "compute" in parsed.raw_calls["app.py::Service.run"]
-    assert "helper" in parsed.raw_calls["app.py::Service.run"]
+    # self.helper() is a member call; bare calls and member calls are kept apart
+    assert "helper" in parsed.self_calls["app.py::Service.run"]
+    assert "helper" not in parsed.raw_calls["app.py::Service.run"]
     assert "Service" in parsed.raw_calls["app.py::standalone"]
-    assert "run" in parsed.raw_calls["app.py::standalone"]
+    assert ("Service", "run") in parsed.qualified_calls["app.py::standalone"]
     assert "helpers" in parsed.imports
 
 
@@ -87,7 +89,7 @@ export class UserService {
     assert "service.ts::UserService.login" in by_id
     assert by_id["service.ts::UserService.login"].kind == "method"
     assert by_id["service.ts::UserService.login"].parent == "UserService"
-    assert "validate" in parsed.raw_calls["service.ts::UserService.login"]
+    assert "validate" in parsed.self_calls["service.ts::UserService.login"]
 
 
 def test_js_analyzer_nested_functions_and_class_arrow_properties() -> None:
@@ -121,7 +123,7 @@ function beta() {
     assert "ctrl.ts::Controller.status" in by_id
     assert "ctrl.ts::alpha.helper" in by_id
     assert "ctrl.ts::beta.helper" in by_id
-    assert "ok" in parsed.raw_calls["ctrl.ts::Controller.handle"]
+    assert "ok" in parsed.self_calls["ctrl.ts::Controller.handle"]
     assert "computeStatus" in parsed.raw_calls["ctrl.ts::Controller.status"]
 
 

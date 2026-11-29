@@ -61,12 +61,26 @@ def _strip_toml_value(raw: str) -> Any:
     return val
 
 
+def _strip_toml_comment(line: str) -> str:
+    """Drop a trailing `# comment`, but keep `#` inside quoted strings (e.g. "src/#gen/*")."""
+    quote: str | None = None
+    for idx, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "#":
+            return line[:idx]
+    return line
+
+
 def _parse_toml_fallback(text: str) -> dict[str, Any]:
     """Minimal TOML subset parser supporting `[check]` and `[[rules]]` on Python 3.10."""
     data: dict[str, Any] = {}
     section: dict[str, Any] = data
     for raw_line in text.splitlines():
-        line = raw_line.split("#", 1)[0].strip()
+        line = _strip_toml_comment(raw_line).strip()
         if not line:
             continue
         if line.startswith("[[") and line.endswith("]]"):
@@ -650,6 +664,7 @@ def load_graph_from_json(json_path: Path) -> CodeGraph:
                 parent=n.get("parent"),
                 fan_in=int(n.get("fan_in", 0)),
                 fan_out=int(n.get("fan_out", 0)),
+                ref_count=int(n.get("ref_count", 0)),
             )
             for n in raw.get("nodes", [])
         ]

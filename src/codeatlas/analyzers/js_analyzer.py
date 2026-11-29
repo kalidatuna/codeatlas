@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bisect
 import re
+from collections import Counter
 
 from ..models import SymbolNode
 from .base import ParsedFile
@@ -55,19 +56,51 @@ def _extract_svelte_scripts(source: str) -> str:
 
 _STRIP_RE = re.compile(
     r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|`(?:\\.|[^`\\])*`'
+    # Candidate regex literal; _strip_comments_and_strings decides from the preceding token.
+    r'|(?P<rx>/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[A-Za-z]*)'
 )
+_REGEX_PREV_CHARS = frozenset("=(,:[!&|?{};")
+_REGEX_PREV_WORDS = ("return", "typeof", "case", "yield", "await")
 
 
-def _blank_match(m: re.Match[str]) -> str:
-    txt = m.group(0)
+def _blank(txt: str) -> str:
     if "\n" not in txt:
         return " " * len(txt)
     return "\n".join(" " * len(part) for part in txt.split("\n"))
 
 
+def _regex_allowed_at(code: str, idx: int) -> bool:
+    """A "/" starts a regex literal (not a division) when an expression is expected here."""
+    j = idx - 1
+    while j >= 0 and code[j] in " \t":
+        j -= 1
+    if j < 0 or code[j] == "\n" or code[j] in _REGEX_PREV_CHARS:
+        return True
+    return code[max(0, j - 5) : j + 1].endswith(_REGEX_PREV_WORDS)
+
+
 def _strip_comments_and_strings(code: str) -> str:
-    """Replace comments and string/template contents with spaces, keeping exact offsets and newlines."""
-    return _STRIP_RE.sub(_blank_match, code)
+    """Blank comments, strings, templates and regex literals, keeping exact offsets and newlines.
+
+    Regex literals matter: `/\\{/` or `/x{2,/` would otherwise unbalance brace matching and
+    swallow every function after it.
+    """
+    out: list[str] = []
+    pos = 0
+    search = _STRIP_RE.search
+    while True:
+        m = search(code, pos)
+        if m is None:
+            out.append(code[pos:])
+            return "".join(out)
+        start = m.start()
+        if m.group("rx") is not None and not _regex_allowed_at(code, start):
+            out.append(code[pos : start + 1])  # division operator: keep it, rescan after it
+            pos = start + 1
+            continue
+        out.append(code[pos:start])
+        out.append(_blank(m.group(0)))
+        pos = m.end()
 
 
 def _find_matching_brace(code: str, open_idx: int) -> int:
@@ -97,9 +130,33 @@ def _line_at(newlines: list[int], idx: int) -> int:
     return bisect.bisect_left(newlines, idx) + 1
 
 
+_DEFAULT_IMPORT_RE = re.compile(r"""^\s*([A-Za-z_$][\w$]*)\s*(?:,|$)""")
+_NAMESPACE_IMPORT_RE = re.compile(r"""\*\s*as\s+([A-Za-z_$][\w$]*)""")
+_REQUIRE_RE = re.compile(
+    r"""(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\(\s*['"]([^'"]+)['"]\s*\)"""
+)
+_IDENT_RE = re.compile(r"""(?<![.\w$])[A-Za-z_$][\w$]*""")
+_MEMBER_RE = re.compile(r"""(?<![.\w$])([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)""")
+_THIS_REF_RE = re.compile(r"""\bthis\.([A-Za-z_$][\w$]*)(?!\s*\()""")
+# this.x() outside any detected method body, e.g. inside a constructor (not a symbol itself)
+_THIS_CALL_RE = re.compile(r"""\bthis\.([A-Za-z_$][\w$]*)\s*\(""")
+
+
+def _module_stem(spec: str) -> str:
+    """'./utils/api.js' -> 'api', './store/index' -> 'store', 'lodash' -> 'lodash'."""
+    parts = [p for p in spec.replace("\\", "/").split("/") if p not in {"", ".", ".."}]
+    if not parts:
+        return ""
+    last = parts[-1].split(".", 1)[0]
+    if last == "index" and len(parts) > 1:
+        return parts[-2].split(".", 1)[0]
+    return last
+
+
 def _extract_calls(
-    body: str, header: str = "", class_name: str | None = None
-) -> tuple[list[str], list[tuple[str, str]]]:
+    body: str, header: str, module_names: dict[str, str]
+) -> tuple[list[str], list[str], list[str], list[tuple[str, str]], list[tuple[str, str]]]:
+    """Split call sites into bare, this.x(), untyped obj.x(), typed Owner.x() and module.x() calls."""
     local_types: dict[str, str] = {}
     for var, cls_name in _TS_TYPE_BIND_RE.findall(header):
         local_types[var] = cls_name
@@ -108,26 +165,42 @@ def _extract_calls(
     for var, cls_name in _TS_TYPE_BIND_RE.findall(body):
         local_types.setdefault(var, cls_name)
 
-    calls = [
-        m.group(1)
-        for m in _CALL_RE.finditer(body)
-        if m.group(1) not in _KEYWORDS
-    ]
+    bare = [m.group(1) for m in _CALL_RE.finditer(body) if m.group(1) not in _KEYWORDS]
+    self_calls: list[str] = []
+    attr_calls: list[str] = []
     qualified: list[tuple[str, str]] = []
+    module_calls: list[tuple[str, str]] = []
     for m in _OBJ_METHOD_CALL_RE.finditer(body):
         obj, meth = m.group(1), m.group(2)
         if meth in _KEYWORDS:
             continue
         if obj == "this":
-            calls.append(meth)
+            self_calls.append(meth)
             continue
         owner = local_types.get(obj)
-        if not owner and obj and obj[0].isupper():
-            owner = obj
         if owner:
             qualified.append((owner, meth))
-        calls.append(meth)
-    return calls, qualified
+        elif obj in module_names:
+            module_calls.append((module_names[obj], meth))
+        elif obj[:1].isupper():
+            qualified.append((obj, meth))
+        else:
+            attr_calls.append(meth)
+    return bare, self_calls, attr_calls, qualified, module_calls
+
+
+def _without_children(clean: str, start: int, end: int, children: list[tuple[int, int]]) -> str:
+    """Return clean[start:end] with nested symbol declarations blanked out (calls belong to them)."""
+    if not children:
+        return clean[start:end]
+    out: list[str] = []
+    pos = start
+    for c_start, c_end in children:
+        out.append(clean[pos:c_start])
+        out.append(_blank(clean[c_start : c_end + 1]))
+        pos = c_end + 1
+    out.append(clean[pos:end])
+    return "".join(out)
 
 
 def analyze_js(source: str, rel_path: str, language: str = "javascript") -> ParsedFile:
@@ -136,10 +209,20 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
 
     imports: list[str] = []
     aliases: dict[str, str] = {}
+    module_names: dict[str, str] = {}  # `import api from './api'`, `import * as api`, `require()`
     for clause, mod in _IMPORT_RE.findall(working):
         imports.append(mod)
         for orig, alias in _NAMED_ALIAS_RE.findall(clause):
             aliases[alias] = orig
+        stem = _module_stem(mod)
+        for rx in (_DEFAULT_IMPORT_RE, _NAMESPACE_IMPORT_RE):
+            bound = rx.search(clause)
+            if bound and stem:
+                module_names[bound.group(1)] = stem
+    for var, mod in _REQUIRE_RE.findall(working):
+        imports.append(mod)
+        if _module_stem(mod):
+            module_names[var] = _module_stem(mod)
 
     clean = _strip_comments_and_strings(working)
     newlines = _build_line_index(clean)
@@ -195,10 +278,13 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
 
     symbols: list[SymbolNode] = []
     raw_calls: dict[str, list[str]] = {}
+    self_calls: dict[str, list[str]] = {}
+    attr_calls: dict[str, list[str]] = {}
     qualified_calls: dict[str, list[tuple[str, str]]] = {}
+    module_calls: dict[str, list[tuple[str, str]]] = {}
     seen_ids: set[str] = set()
 
-    for decl_start, open_brace, close_idx, name, kind in raw_spans:
+    for idx, (decl_start, open_brace, close_idx, name, kind) in enumerate(raw_spans):
         while scope_stack and scope_stack[-1][0] < decl_start:
             scope_stack.pop()
 
@@ -222,17 +308,53 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
             )
         )
         if kind != "class":
-            class_parent = parent if (scope_stack and scope_stack[-1][2] == "class") else None
-            rcalls, qcalls = _extract_calls(
-                clean[open_brace + 1 : close_idx],
-                header=clean[decl_start:open_brace],
-                class_name=class_parent,
+            # Direct children only: their calls are attributed to them, not to this symbol.
+            children: list[tuple[int, int]] = []
+            for j in range(idx + 1, len(raw_spans)):
+                c_start, c_close = raw_spans[j][0], raw_spans[j][2]
+                if c_start > close_idx:
+                    break
+                if c_close <= close_idx and (not children or c_start > children[-1][1]):
+                    children.append((c_start, c_close))
+            body = _without_children(clean, open_brace + 1, close_idx, children)
+            bare, this_calls, untyped, qcalls, mcalls = _extract_calls(
+                body, clean[decl_start:open_brace], module_names
             )
-            raw_calls[sym_id] = rcalls
+            raw_calls[sym_id] = bare
+            if this_calls:
+                self_calls[sym_id] = this_calls
+            if untyped:
+                attr_calls[sym_id] = untyped
             if qcalls:
                 qualified_calls[sym_id] = qcalls
+            if mcalls:
+                module_calls[sym_id] = mcalls
 
         scope_stack.append((close_idx, name, kind))
+
+    # References that keep a symbol alive without a resolvable call edge: callbacks
+    # (`el.onclick = handler`, `arr.map(fmt)`), exports and top-level calls (`init();`).
+    # Every bare identifier occurrence beyond the declaration itself counts.
+    merged: list[list[int]] = []  # union of function/method body ranges
+    for b_open, b_close in sorted((sp[1], sp[2]) for sp in raw_spans if sp[4] != "class"):
+        if merged and b_open <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b_close)
+        else:
+            merged.append([b_open, b_close])
+    merged_starts = [r[0] for r in merged]
+
+    def inside_body(pos: int) -> bool:
+        i = bisect.bisect_right(merged_starts, pos) - 1
+        return i >= 0 and merged[i][0] < pos < merged[i][1]
+
+    occurrences = Counter(_IDENT_RE.findall(clean))
+    occurrences.subtract(Counter(sp[3] for sp in raw_spans))
+    refs = {aliases.get(name, name) for name, cnt in occurrences.items() if cnt > 0 and name not in _KEYWORDS}
+    module_refs = {
+        (module_names[obj], attr)
+        for obj, attr in _MEMBER_RE.findall(clean)
+        if obj in module_names
+    } if module_names else set()
 
     return ParsedFile(
         symbols=symbols,
@@ -240,4 +362,12 @@ def analyze_js(source: str, rel_path: str, language: str = "javascript") -> Pars
         qualified_calls=qualified_calls,
         imports=imports,
         aliases=aliases,
+        split_calls=True,
+        self_calls=self_calls,
+        attr_calls=attr_calls,
+        module_calls=module_calls,
+        refs=refs,
+        self_refs=set(_THIS_REF_RE.findall(clean))
+        | {m.group(1) for m in _THIS_CALL_RE.finditer(clean) if not inside_body(m.start())},
+        module_refs=module_refs,
     )
