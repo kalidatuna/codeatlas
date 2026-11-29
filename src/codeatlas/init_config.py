@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from .models import CodeGraph
@@ -49,7 +50,7 @@ def suggest_rules(graph: CodeGraph) -> list[tuple[str, str, str]]:
     return rules
 
 
-def render_config(graph: CodeGraph) -> str:
+def render_config(graph: CodeGraph, *, scan_ignores: list[str] | None = None) -> str:
     st = graph.stats()
     callables = max(1, sum(1 for n in graph.nodes if n.kind != "class"))
     dead_ratio = st["unreferenced_count"] / callables
@@ -61,6 +62,16 @@ def render_config(graph: CodeGraph) -> str:
         "# In CI, prefer the baseline mode so existing debt never blocks a PR:",
         "#   codeatlas check . --baseline origin/main",
         "",
+    ]
+    if scan_ignores:
+        patterns = json.dumps(scan_ignores, ensure_ascii=False)
+        # Encode Unicode as TOML scalar escapes to avoid JSON surrogate pairs.
+        patterns = "".join(
+            char if " " <= char <= "~" else f"\\U{ord(char):08X}"
+            for char in patterns
+        )
+        lines += ["[scan]", f"ignore = {patterns}", ""]
+    lines += [
         "[check]",
         f"max_cycles = {st['cycle_count']}        # today's count; lower it as you remove cycles",
         f"min_health = {max(0, st['health_score'] - 5)}       # today's score minus a small margin",
@@ -84,9 +95,11 @@ def render_config(graph: CodeGraph) -> str:
     return "\n".join(lines)
 
 
-def write_config(graph: CodeGraph, root: Path, force: bool = False) -> tuple[Path, bool]:
+def write_config(
+    graph: CodeGraph, root: Path, force: bool = False, *, scan_ignores: list[str] | None = None,
+) -> tuple[Path, bool]:
     target = (root if root.is_dir() else root.parent) / ".codeatlas.toml"
     if target.exists() and not force:
         return target, False
-    target.write_text(render_config(graph), encoding="utf-8")
+    target.write_text(render_config(graph, scan_ignores=scan_ignores), encoding="utf-8")
     return target, True
