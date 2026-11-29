@@ -5,138 +5,89 @@
 [![Python](https://img.shields.io/pypi/pyversions/codeatlas-viz)](https://pypi.org/project/codeatlas-viz/)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](https://github.com/kutyfuty/codeatlas/blob/main/pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/kutyfuty/codeatlas/blob/main/LICENSE)
+[![architecture](https://raw.githubusercontent.com/kutyfuty/codeatlas/main/docs/badge.svg)](https://kutyfuty.github.io/codeatlas/demo/codeatlas/)
 
-**Zero-config local codebase architecture, call-graph, blast-radius & MCP tool.**
+**Architecture guardrails for human- and AI-written code.** CodeAtlas maps your call graph, tells you (or your coding agent) what a change will break, and fails CI when a PR adds a new circular dependency or crosses a layer boundary. One `pip install`, zero runtime dependencies, nothing leaves your machine.
 
-Inspect functions, classes, call-graph hubs, unreferenced ("dead") code, circular dependencies, and shortest call paths in your terminal or browser—with zero cloud uploads, zero configuration files, and zero runtime dependencies for the CLI.
+### 👉 [Live demo: explore Flask's call graph in your browser](https://kutyfuty.github.io/codeatlas/demo/flask/)
 
-![CodeAtlas interactive Svelte call-graph demo](https://raw.githubusercontent.com/kutyfuty/codeatlas/main/docs/demo.gif)
+![CodeAtlas showing the blast radius of Flask's render_template](https://raw.githubusercontent.com/kutyfuty/codeatlas/main/docs/screenshot-blast-radius.jpg)
 
-<details>
-<summary>More screenshots (Overview, Focus 1-hop, File-level Graph)</summary>
+```bash
+uvx codeatlas-viz serve .                              # interactive map of the current repo, no install
+claude mcp add codeatlas -- uvx codeatlas-viz mcp      # give Claude Code the map + a self-check tool
+```
 
-| Symbol Graph & Path Finder | Focus 1-Hop Isolation | File Dependency Map |
-|---|---|---|
-| ![CodeAtlas Symbol Graph](https://raw.githubusercontent.com/kutyfuty/codeatlas/main/docs/demo-ui.png) | ![CodeAtlas Focus 1-Hop](https://raw.githubusercontent.com/kutyfuty/codeatlas/main/docs/demo-focus.png) | ![CodeAtlas File Graph](https://raw.githubusercontent.com/kutyfuty/codeatlas/main/docs/demo-files.png) |
-
-</details>
+<!-- mcp-name: io.github.kutyfuty/codeatlas -->
 
 ---
 
-## Key Features
+## Why CodeAtlas
 
-- **Zero Runtime Dependencies:** Pure Python standard-library CLI (`pip` / `pipx` ready), with optional `codeatlas-viz[treesitter]` extra for Tree-sitter AST parsing.
-- **Multi-Language Analysis (9 Languages):**
-  - **Python:** Full iterative `ast` parsing for classes, methods, nested functions, docstrings, relative imports, and import aliases.
-  - **JavaScript / TypeScript / Svelte:** Structural analysis (or optional Tree-sitter AST) of functions, arrow functions, ES6 classes, methods, getters/setters, class arrow properties, and `<script>` blocks.
-  - **Go / Rust / Java / C / C++:** Structural parsing (or optional Tree-sitter AST) of structs, traits/impl blocks, receiver methods, classes, and member call sites.
-- **Change Impact / Blast Radius (`codeatlas impact`):**
-  - Reads local `git diff` (or explicit `--file` / `--symbol` / `--diff REF`) and traces every upstream caller, affected entrypoint, and test reaching changed code.
-- **CI Architecture Gate (`codeatlas check`):**
-  - Enforces `--max-cycles`, `--min-health`, `--max-dead-ratio`, and module boundary rules (`--rule ui/*:db/*` or `.codeatlas.toml`) in CI pipelines.
-- **Built-in Stdio MCP Server (`codeatlas mcp`):**
-  - Zero-dependency Model Context Protocol server exposing call-graph, shortest-path, dead-code, and blast-radius tools to Claude Code, Cursor, or Windsurf.
-- **Architectural Health Score & Standalone Exports (`export`):**
-  - Computes a `0–100` repository health score and exports standalone `.html`, GitHub-flavored `.md`, `.mmd` (Mermaid), and `.json`.
-- **Interactive Svelte 5 Web UI (`codeatlas serve`):**
-  - Switch between **Symbol**, **File**, and **Folder Cluster** views with interactive folder drill-down and spatial grid force layout.
-  - **Hubs, Circular Dependencies (`Cycles`), Unreferenced (`Dead`), and Blast Radius (`Impact`)** tabs.
-  - **Shortest Call-Path Finder (BFS):** Highlight the exact call chain (`A → ... → B`) between any two symbols.
-  - **Focus 1-Hop Mode, Live Source Preview, and `.svg`/`.mmd` downloads.**
+Coding agents write a lot of code quickly. They also quietly add import cycles, call the database from the UI layer, and change functions without knowing who calls them. CodeAtlas gives you three things in one small tool:
 
----
+| | What you get |
+|---|---|
+| **For your agent** (MCP) | `check_changes` lets the agent verify its own edits before it says "done": new cycles, new boundary violations, health delta, blast radius. Plus callers/callees, shortest call path, file outline and symbol source in one call. 11 tools, so the schema stays small in the prompt. |
+| **For you** (UI) | `codeatlas serve`: an interactive call graph with hubs, cycles, unreferenced code, path finder and blast radius. `codeatlas export --format site` publishes the same map as a static site, like the [live demo](https://kutyfuty.github.io/codeatlas/). |
+| **For CI** (rules) | `codeatlas check --baseline origin/main` fails only on **new** cycles or boundary violations, so legacy debt doesn't block you. A GitHub Action posts an architecture diff + blast radius comment on every PR. |
 
-## Architecture Overview
+And it stays out of your way: pure Python standard library, no database, no index directory, no daemon, no API keys, no telemetry. It scans a few hundred files in seconds and works offline or in locked-down CI.
 
-```mermaid
-flowchart LR
-    CLI["cli.py (main)"] --> Scanner["scanner.py (scan_directory)"]
-    CLI --> Server["server.py (serve_graph)"]
-    Scanner --> AnalyzerRegistry["analyzers/__init__.py (analyze_file)"]
-    AnalyzerRegistry --> PyAnalyzer["python_analyzer.py (analyze_python)"]
-    AnalyzerRegistry --> JsAnalyzer["js_analyzer.py (analyze_js)"]
-    Scanner --> GraphModel["models.py (CodeGraph)"]
-    Server --> WebUI["Svelte 5 Web UI (/api/graph & /api/file)"]
-```
-
----
-
-## Installation
+## Quick start
 
 ```bash
-# Run directly with pipx / uvx
-pipx install codeatlas-viz
+pip install codeatlas-viz        # or: uvx codeatlas-viz <command>, pipx install codeatlas-viz
 
-# Optional: install Tree-sitter AST backend for non-Python languages
-pip install "codeatlas-viz[treesitter]"
-
-# Or install from source
-git clone https://github.com/kutyfuty/codeatlas.git
-cd codeatlas
-pip install -e .
+codeatlas scan .                 # terminal summary: hubs, cycles, health score
+codeatlas serve .                # interactive UI at http://127.0.0.1:4173
+codeatlas impact .               # blast radius of your uncommitted changes
+codeatlas check . --baseline origin/main --max-cycles 0   # CI gate: fail on new cycles only
 ```
 
-## Usage
+Languages: Python (full `ast`), JavaScript, TypeScript and Svelte (structural parser, optional Tree-sitter), Go, Rust, Java, C and C++ (structural parser, optional Tree-sitter: `pip install "codeatlas-viz[treesitter]"`).
 
-### 1. Terminal Summary (`scan`)
+## Use it with your coding agent (MCP)
+
+**Claude Code**
 
 ```bash
-codeatlas .
-# or explicitly:
-codeatlas scan /path/to/repo
+claude mcp add codeatlas -- uvx codeatlas-viz mcp
 ```
 
-### 2. Interactive Web UI (`serve`)
+or install it as a plugin, which also adds a `/codeatlas:check` skill:
 
-```bash
-codeatlas serve .
-# Custom port / without auto-opening browser:
-codeatlas serve /path/to/repo --port 4173 --no-open
+```text
+/plugin marketplace add kutyfuty/codeatlas
+/plugin install codeatlas@codeatlas
 ```
 
-The UI server listens on `127.0.0.1` only, previews nothing but the scanned source files, and refuses requests from other websites (no CORS, Host-header and `Sec-Fetch-Site` checks). Passing `--host 0.0.0.0` exposes your source code to everyone on the network.
+**Cursor, Windsurf, Claude Desktop, any MCP client**
 
-### 3. Export Graph (`export`)
-
-```bash
-# Export as self-contained single-file HTML report
-codeatlas export . --format html -o report.html
-
-# Export as GitHub-flavored Markdown summary (great for PR comments / CI)
-codeatlas export . --format markdown -o SUMMARY.md
-
-# Export as Mermaid flowchart
-codeatlas export . --format mermaid -o architecture.mmd
-
-# Export full graph analytics as JSON
-codeatlas export . --format json -o graph.json
+```json
+{
+  "mcpServers": {
+    "codeatlas": { "command": "uvx", "args": ["codeatlas-viz", "mcp", "/path/to/repo"] }
+  }
+}
 ```
 
-### 4. Change Blast Radius (`impact`)
+| Tool | What it answers |
+|---|---|
+| `check_changes` | Did my edits add a cycle, break a boundary rule or lower the health score? What do they affect? |
+| `blast_radius` | Who calls this file/symbol (transitively), which entrypoints and tests reach it? |
+| `get_symbol` | Source + direct callers + callees of a symbol in one call |
+| `get_callers` / `get_callees` | Direct neighbours in the call graph |
+| `trace_path` | Shortest call chain from A to B |
+| `get_file_outline` | Classes/functions in a file with line ranges and fan-in/out |
+| `search_symbols` | Find symbols by name or path |
+| `get_overview` | Size, languages, hubs, cycles, health score |
+| `find_cycles_and_dead_code` | Cycles, unreferenced callables, rule violations |
+| `rescan` | Force a rescan (the graph also refreshes automatically when scanned files change) |
 
-```bash
-# Trace upstream callers, entrypoints & tests affected by git working-tree diff
-codeatlas impact .
+## Architecture rules in CI
 
-# Or check a specific git diff / file / symbol as Markdown (ideal for PR comments)
-codeatlas impact . --diff HEAD~1 --format markdown
-codeatlas impact . --symbol scan_directory
-```
-
-### 5. CI Architecture Gate (`check`) & Baseline Diff (`diff`)
-
-```bash
-# Enforce rules on the full repo
-codeatlas check . --max-cycles 0 --min-health 80 --rule "src/ui/*:src/db/*"
-
-# Baseline mode: ignore pre-existing tech debt, fail ONLY on new cycles or rule violations
-codeatlas check . --baseline origin/main --max-cycles 0
-
-# Architecture diff + PR blast-radius Markdown report
-codeatlas diff . --base origin/main --with-impact --format markdown
-```
-
-Or define persistent rules in `.codeatlas.toml`:
+Put rules in `.codeatlas.toml`:
 
 ```toml
 [check]
@@ -144,14 +95,18 @@ max_cycles = 0
 min_health = 80
 
 [[rules]]
-name = "UI must go through service layer"
+name = "UI must go through the service layer"
 from = "src/ui/*"
 forbid = "src/db/*"
 ```
 
-### 6. GitHub Action (Automated PR Architecture Comments & CI Gate)
+```bash
+codeatlas check .                                   # whole repo
+codeatlas check . --baseline origin/main            # only NEW cycles / violations fail
+codeatlas diff . --base origin/main --with-impact --format markdown   # PR report
+```
 
-Drop this into `.github/workflows/codeatlas.yml` to post a deduplicated Blast Radius & Architecture Diff comment on every Pull Request and block newly introduced cycles:
+### GitHub Action
 
 ```yaml
 name: CodeAtlas Architecture
@@ -167,40 +122,62 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: kutyfuty/codeatlas@v0.4.0
+      - uses: kutyfuty/codeatlas@v0.5.0
         with:
           baseline-only: "true"
           comment-on-pr: "true"
 ```
 
-### 7. Built-in MCP Server (`mcp`)
-
-Add CodeAtlas to Claude Code / Cursor / Windsurf via zero-dependency stdio JSON-RPC:
-
-```json
-{
-  "mcpServers": {
-    "codeatlas": {
-      "command": "codeatlas",
-      "args": ["mcp", "/path/to/repo"]
-    }
-  }
-}
-```
-
----
-
-## Development & Testing
+## Share your architecture map
 
 ```bash
-# Backend tests
-pip install -e ".[dev]"
-pytest -v
+# Static interactive site (GitHub Pages, Netlify, any host). Code previews link to GitHub:
+codeatlas export . --format site -o site/ --source-url https://github.com/you/repo/blob/main
 
-# Rebuild Svelte static bundle (outputs to src/codeatlas/web/)
-cd frontend
-npm install
-npm run build
+# Health badge for your README:
+codeatlas export . --format badge -o docs/codeatlas-badge.svg
+
+# Single-file HTML report, Markdown summary, Mermaid diagram or raw JSON:
+codeatlas export . --format html -o report.html
+codeatlas export . --format markdown -o SUMMARY.md
+codeatlas export . --format mermaid -o architecture.mmd
+codeatlas export . --format json -o graph.json
+```
+
+Exports never contain your local absolute paths. The site only includes source code if you pass `--embed-source`.
+
+## How it compares
+
+There are excellent code-graph tools; pick the one that fits your workload. Facts below are from each project's own documentation as of November 2026.
+
+| | CodeAtlas | code-review-graph | GitNexus | Serena | import-linter / dependency-cruiser |
+|---|---|---|---|---|---|
+| Install footprint | stdlib only, no index | Tree-sitter + SQLite index | Node + native builds + graph DB | Python + language servers | Python-only / JS-only |
+| License | MIT | MIT | PolyForm Noncommercial | see repo (license changed in v2) | BSD / MIT |
+| Configurable layer rules + baseline gate | ✅ | coupling warnings | — | — | ✅ (imports only, one language) |
+| Agent self-check of its edits | ✅ `check_changes` | ✅ impact radius | ✅ change detection | — | — |
+| Interactive UI / static site export | ✅ / ✅ | D3 viz | web explorer | — | graphs via Graphviz |
+| Precision | heuristic, name/type/import based | Tree-sitter AST | Tree-sitter AST | compiler-grade (LSP) | exact imports |
+| Languages | 9 | ~35 | 10–18 | 40+ | 1 each |
+
+**Where CodeAtlas is the better fit:** you want layer rules and "no new cycles" enforced in CI across languages, a tiny MCP surface for your agent, and zero setup (works in air-gapped or locked-down environments).
+**Where others win:** very large monorepos, compiler-grade precision (Serena), many more languages, semantic search, persistent indexes.
+
+## Accuracy notes
+
+CodeAtlas resolves calls statically. Bare calls, `self.x()`, typed receivers (`svc: Service`, `x = Service()`), module calls (`utils.load()`) and package re-exports are resolved; calls on untyped receivers only match code in imported modules, and generic names (`get`, `pop`, `json`...) are never guessed. Dynamic dispatch (`getattr`, dependency injection) can't be seen statically, so "unreferenced" means *candidate*, not proof. Bug reports with a minimal example are very welcome.
+
+## Security
+
+`codeatlas serve` listens on `127.0.0.1` only, previews nothing but the scanned source files, and refuses requests from other websites (no CORS, Host-header and `Sec-Fetch-Site` checks). Passing `--host 0.0.0.0` exposes your source code to everyone on the network. Git refs from the API, MCP and CLI are validated so they can't be turned into git options.
+
+## Contributing
+
+New language analyzers, resolution improvements and UI ideas are all welcome. Look for [`good first issue`](https://github.com/kutyfuty/codeatlas/labels/good%20first%20issue) and read [CONTRIBUTING.md](CONTRIBUTING.md).
+
+```bash
+pip install -e ".[dev]" && pytest          # backend tests
+cd frontend && npm ci && npm run build     # rebuild the UI bundle (src/codeatlas/web/)
 ```
 
 ## License

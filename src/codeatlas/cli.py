@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -175,7 +176,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--fail-on-health-drop", action="store_true", help="Exit 2 if health score decreased")
 
     p_mcp = sub.add_parser("mcp", help="Start a zero-dependency stdio MCP server for AI coding agents.")
-    p_mcp.add_argument("path", nargs="?", default=".", help="Target repository path (default: .)")
+    p_mcp.add_argument(
+        "path",
+        nargs="?",
+        default=None,
+        help="Target repository path (default: $CLAUDE_PROJECT_DIR if set, else the current directory)",
+    )
 
     return parser
 
@@ -193,6 +199,8 @@ def main(argv: list[str] | None = None) -> int:
         # Default convenience: `codeatlas [path]` behaves like `scan`
         return _print_summary(Path("."))
 
+    if args.command == "mcp" and args.path is None:
+        args.path = os.environ.get("CLAUDE_PROJECT_DIR") or "."
     target = Path(args.path)
     if not target.exists():
         print(f"Error: path does not exist: {target}", file=sys.stderr)

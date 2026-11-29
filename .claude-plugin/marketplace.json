@@ -1,0 +1,17 @@
+{
+  "name": "codeatlas",
+  "description": "CodeAtlas: call graph, blast radius and architecture guardrails for Claude Code",
+  "owner": {
+    "name": "kutyfuty",
+    "url": "https://github.com/kutyfuty"
+  },
+  "plugins": [
+    {
+      "name": "codeatlas",
+      "source": "./plugins/codeatlas",
+      "description": "Gives Claude a map of your codebase (callers, callees, blast radius) and a check_changes tool to verify edits don't add cycles or break layer rules.",
+      "category": "development",
+      "tags": ["architecture", "call-graph", "mcp", "code-review"]
+    }
+  ]
+}

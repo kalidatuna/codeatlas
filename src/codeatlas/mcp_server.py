@@ -201,6 +201,8 @@ class CodeAtlasMCPServer:
         matches = resolve_symbols(self.graph, query)
         if not matches:
             return {"found": False, "error": f"Symbol not found: {query}"}
+        # Several symbols share the name: show the most connected one, list the others.
+        matches = sorted(matches, key=lambda n: (n.fan_in + n.fan_out), reverse=True)
         sym = matches[0]
         neighbors_in = self._neighbors(sym.id, "in")["results"][0]["callers"]
         neighbors_out = self._neighbors(sym.id, "out")["results"][0]["callees"]

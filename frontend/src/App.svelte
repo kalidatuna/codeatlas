@@ -158,6 +158,13 @@
     };
   }
 
+  function focusImpact() {
+    requestAnimationFrame(() => {
+      const hit = visibleNodes.filter((n) => impactSeedSet.has(n.id) || impactUpstreamSet.has(n.id));
+      if (hit.length) fitToView(hit);
+    });
+  }
+
   async function loadImpact(opts = {}) {
     if (!graph) return;
     if (STATIC_MODE) {
@@ -168,6 +175,7 @@
         viewMode = 'symbols';
         recomputeLayout();
       }
+      focusImpact();
       return;
     }
     impactLoading = true;
@@ -186,6 +194,7 @@
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       impactData = await res.json();
       sidebarTab = 'impact';
+      focusImpact();
       if (viewMode === 'folders') {
         viewMode = 'symbols';
         recomputeLayout();
@@ -1787,6 +1796,14 @@
 
     .stats {
       flex-wrap: wrap;
+      flex-shrink: 1;
+      width: 100%;
+      min-width: 0;
+    }
+
+    .brand {
+      min-width: 0;
+      max-width: 100%;
     }
 
     .workspace {
