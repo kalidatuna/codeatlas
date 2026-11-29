@@ -318,7 +318,9 @@ def scan_directory(root_path: str | Path, extra_ignores: list[str] | None = None
     all_nodes: list[SymbolNode] = []
 
     if root.is_file():
-        analyzed = analyze_file(root, root.name)
+        compiled_patterns = _compile_ignore_patterns(extra_ignores or [])
+        ignored = any(pattern.match(root.name) for pattern in compiled_patterns)
+        analyzed = None if ignored else analyze_file(root, root.name)
         if analyzed is not None:
             lang, line_count, parsed = analyzed
             files.append(

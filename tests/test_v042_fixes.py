@@ -321,9 +321,10 @@ def test_badge_export(tmp_path: Path) -> None:
 def test_mcp_symbol_outline_check_changes_and_auto_refresh(tmp_path: Path) -> None:
     repo = _git_repo(tmp_path)
     (repo / "m.py").write_text("def a():\n    return b()\n\ndef b():\n    return a()\n", encoding="utf-8")
+    (repo / "generated.py").write_text("def generated():\n    return 1\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
     subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "c2"], cwd=repo, check=True)
-    server = CodeAtlasMCPServer(repo)
+    server = CodeAtlasMCPServer(repo, extra_ignores=["generated.py"])
 
     sym = server.call_tool("get_symbol", {"symbol": "a"})
     assert sym["found"] and "return b()" in sym["source"]
@@ -331,6 +332,7 @@ def test_mcp_symbol_outline_check_changes_and_auto_refresh(tmp_path: Path) -> No
 
     outline = server.call_tool("get_file_outline", {"file": "./m.py"})
     assert [s["name"] for s in outline["symbols"]] == ["a", "b"]
+    assert not server.call_tool("get_file_outline", {"file": "generated.py"})["found"]
 
     # Agent edits code: introduce c() and a new cycle b <-> c; next call sees it without rescan
     import os as _os
@@ -345,6 +347,8 @@ def test_mcp_symbol_outline_check_changes_and_auto_refresh(tmp_path: Path) -> No
     assert any(set(c) == {"m.py::b", "m.py::c"} for c in res["new_cycles"])
     assert res["ok"] is False
     assert "m.py::c" in res["added_symbols"]
+    assert "generated.py::generated" not in res["removed_symbols"]
+    assert {file.path for file in server.graph.files} == {"m.py"}
     assert "m.py" in res["blast_radius"]["changed_files"]
 
     tools = server.handle_message({"jsonrpc": "2.0", "id": 9, "method": "tools/list"})
@@ -488,7 +492,7 @@ def test_mcp_initialize_does_not_scan(tmp_path: Path, monkeypatch) -> None:
     repo = _git_repo(tmp_path)
     calls = []
     real = mcp.scan_directory
-    monkeypatch.setattr(mcp, "scan_directory", lambda root: calls.append(root) or real(root))
+    monkeypatch.setattr(mcp, "scan_directory", lambda root, **kwargs: calls.append(root) or real(root, **kwargs))
     server = mcp.CodeAtlasMCPServer(repo)
     server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
     server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})

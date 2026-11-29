@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import __version__
 from .analysis import (
+    _strip_dot_slash,
     compare_graphs,
     compute_impact,
     dump_json,
@@ -33,7 +34,7 @@ from .init_config import render_config, suggest_rules, write_config
 from .site import export_site, render_badge, render_card
 
 
-def _scan(root: Path):
+def _scan(root: Path, extra_ignores: list[str] | None = None):
     """scan_directory with a short notice on interactive terminals (big repos take seconds)."""
     import time
 
@@ -41,7 +42,7 @@ def _scan(root: Path):
     if interactive:
         print(f"Scanning {root} ...", end="", file=sys.stderr, flush=True)
     started = time.perf_counter()
-    graph = scan_directory(root)
+    graph = scan_directory(root, extra_ignores=extra_ignores)
     if interactive:
         print(
             f"\r{len(graph.files)} files, {len(graph.nodes)} symbols in {time.perf_counter() - started:.1f}s"
@@ -52,8 +53,8 @@ def _scan(root: Path):
     return graph
 
 
-def _print_summary(root: Path) -> int:
-    graph = _scan(root)
+def _print_summary(root: Path, extra_ignores: list[str]) -> int:
+    graph = _scan(root, extra_ignores)
     stats = graph.stats()
 
     print(f"CodeAtlas v{__version__} — {graph.root}")
@@ -90,12 +91,13 @@ def _handle_export(
     fmt: str,
     output: str | None,
     *,
+    extra_ignores: list[str],
     title: str | None = None,
     source_url: str | None = None,
     embed_source: bool = False,
 ) -> int:
     normalized = {"md": "markdown", "mmd": "mermaid"}.get(fmt, fmt)
-    graph = _scan(root)
+    graph = _scan(root, extra_ignores)
     if normalized == "site":
         if not output:
             print("Error: --format site needs an output directory: -o site/", file=sys.stderr)
@@ -213,6 +215,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target repository path (default: $CLAUDE_PROJECT_DIR if set, else the current directory)",
     )
 
+    for scan_parser in (p_scan, p_serve, p_export, p_impact, p_check, p_diff, p_mcp):
+        scan_parser.add_argument(
+            "--ignore", action="append", default=[], metavar="PATTERN",
+            help="Exclude a file or directory pattern from the scan (repeatable)",
+        )
+
     return parser
 
 
@@ -240,15 +248,11 @@ def main(argv: list[str] | None = None) -> int:
     _configure_output()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     known_cmds = {"scan", "serve", "export", "impact", "check", "diff", "mcp", "init"}
-    if raw_argv and not raw_argv[0].startswith("-") and raw_argv[0] not in known_cmds:
+    if not raw_argv or (not raw_argv[0].startswith("-") and raw_argv[0] not in known_cmds):
         raw_argv = ["scan", *raw_argv]
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
-
-    if args.command is None:
-        # Default convenience: `codeatlas [path]` behaves like `scan`
-        return _print_summary(Path("."))
 
     if args.command == "mcp" and args.path is None:
         args.path = os.environ.get("CLAUDE_PROJECT_DIR") or "."
@@ -257,13 +261,38 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: path does not exist: {target}", file=sys.stderr)
         return 1
 
+    if args.command == "init":
+        graph = _scan(target)
+        if args.print_only:
+            print(render_config(graph))
+            return 0
+        path, written = write_config(graph, target, force=args.force)
+        if not written:
+            print(f"{path} already exists (use --force to overwrite, --print to preview).", file=sys.stderr)
+            return 1
+        rules = suggest_rules(graph)
+        print(f"Wrote {path} with today's baseline" + (f" and {len(rules)} suggested boundary rule(s)." if rules else "."))
+        print("Next: codeatlas check .   (or in CI: codeatlas check . --baseline origin/main)")
+        return 0
+
+    config_path = getattr(args, "config", None)
+    try:
+        cfg = load_config(target, Path(config_path) if config_path else None)
+        for raw_rule in getattr(args, "rules", []):
+            cfg.rules.append(parse_rule_spec(raw_rule))
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    extra_ignores = [_strip_dot_slash(pattern) for pattern in [*cfg.scan_ignores, *args.ignore]]
+
     if args.command == "scan":
-        return _print_summary(target)
+        return _print_summary(target, extra_ignores)
     if args.command == "export":
         return _handle_export(
             target,
             args.format,
             args.output,
+            extra_ignores=extra_ignores,
             title=args.title,
             source_url=args.source_url,
             embed_source=args.embed_source,
@@ -275,7 +304,7 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
                 return 1
-        graph = _scan(target)
+        graph = _scan(target, extra_ignores)
         impact = compute_impact(
             graph,
             changed_files=args.files or None,
@@ -293,13 +322,6 @@ def main(argv: list[str] | None = None) -> int:
             print(format_impact_text(impact))
         return 0
     if args.command == "check":
-        try:
-            cfg = load_config(target, Path(args.config) if args.config else None)
-            for raw_rule in args.rules:
-                cfg.rules.append(parse_rule_spec(raw_rule))
-        except (FileNotFoundError, ValueError) as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
         if args.max_cycles is not None:
             cfg.max_cycles = args.max_cycles
         if args.min_health is not None:
@@ -307,14 +329,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.max_dead_ratio is not None:
             cfg.max_dead_ratio = args.max_dead_ratio
 
-        graph = _scan(target)
+        graph = _scan(target, extra_ignores)
         if args.baseline_json or args.baseline:
             try:
                 if args.baseline_json:
                     base_graph = load_graph_from_json(Path(args.baseline_json))
                     base_label = args.baseline_json
                 else:
-                    base_graph = scan_git_ref(target, args.baseline)
+                    base_graph = scan_git_ref(target, args.baseline, extra_ignores=extra_ignores)
                     base_label = args.baseline
             except (FileNotFoundError, ValueError) as exc:
                 print(f"Error: {exc}", file=sys.stderr)
@@ -330,20 +352,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["passed"] else 2
     if args.command == "diff":
         try:
-            cfg = load_config(target, Path(args.config) if args.config else None)
-            for raw_rule in args.rules:
-                cfg.rules.append(parse_rule_spec(raw_rule))
             if args.baseline_json:
                 base_graph = load_graph_from_json(Path(args.baseline_json))
                 base_label = args.baseline_json
             else:
-                base_graph = scan_git_ref(target, args.base)
+                base_graph = scan_git_ref(target, args.base, extra_ignores=extra_ignores)
                 base_label = args.base
         except (FileNotFoundError, ValueError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
-        head_graph = _scan(target)
+        head_graph = _scan(target, extra_ignores)
         diff_res = compare_graphs(base_graph, head_graph, config=cfg, base_label=base_label)
         impact_res = None
         if args.with_impact:
@@ -369,22 +388,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2 if failed else 0
     if args.command == "mcp":
-        return serve_mcp_stdio(target)
-    if args.command == "init":
-        graph = _scan(target)
-        if args.print_only:
-            print(render_config(graph))
-            return 0
-        path, written = write_config(graph, target, force=args.force)
-        if not written:
-            print(f"{path} already exists (use --force to overwrite, --print to preview).", file=sys.stderr)
-            return 1
-        rules = suggest_rules(graph)
-        print(f"Wrote {path} with today's baseline" + (f" and {len(rules)} suggested boundary rule(s)." if rules else "."))
-        print("Next: codeatlas check .   (or in CI: codeatlas check . --baseline origin/main)")
-        return 0
+        return serve_mcp_stdio(target, extra_ignores=extra_ignores)
     if args.command == "serve":
-        graph = _scan(target)
+        graph = _scan(target, extra_ignores)
         try:
             serve_graph(
                 target,
@@ -392,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
                 host=args.host,
                 port=args.port,
                 open_browser=not args.no_open,
+                extra_ignores=extra_ignores,
             )
         except RuntimeError as exc:
             print(f"Error: {exc}", file=sys.stderr)
