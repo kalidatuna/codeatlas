@@ -11,6 +11,9 @@
   let langFilter = $state('all');
   let focusOnly = $state(false);
   let hideTests = $state(false);
+  let moreOpen = $state(false); // secondary controls on phones
+  const activePointers = new Map(); // pointerId -> {x, y}, for pinch-to-zoom
+  let pinch = null;
   let firstLoad = true;
   // Folders deeper than this are merged into their ancestor so big repos stay readable.
   let folderDepthLimit = 99;
@@ -331,10 +334,17 @@
     layoutNodes(rankedNodes, activeData.edges);
   }
 
+  // On phones the details sheet covers the lower part of the canvas; fit into what is visible.
+  function coveredBottom() {
+    if (!canvasEl || typeof window === 'undefined' || window.innerWidth > 900 || !selectedId) return 0;
+    const rect = canvasEl.getBoundingClientRect();
+    return Math.max(0, rect.bottom - window.innerHeight * 0.45);
+  }
+
   function fitToView(nodes, posMap = null) {
     if (!canvasEl || !nodes || nodes.length === 0) return;
     const width = canvasEl.clientWidth || 900;
-    const height = canvasEl.clientHeight || 600;
+    const height = Math.max(160, (canvasEl.clientHeight || 600) - coveredBottom());
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     for (const n of nodes) {
       const p = posMap ? posMap[n.id] : posOf(n.id);
@@ -874,7 +884,38 @@
     zoom = nextZoom;
   }
 
+  function zoomAt(factor, cx, cy) {
+    const nextZoom = Math.max(0.15, Math.min(4, zoom * factor));
+    const scale = nextZoom / zoom;
+    pan = { x: cx - (cx - pan.x) * scale, y: cy - (cy - pan.y) * scale };
+    zoom = nextZoom;
+  }
+
+  function zoomButton(factor) {
+    if (!canvasEl) return;
+    zoomAt(factor, canvasEl.clientWidth / 2, canvasEl.clientHeight / 2);
+  }
+
+  function pinchState() {
+    const pts = [...activePointers.values()];
+    const rect = canvasEl.getBoundingClientRect();
+    return {
+      dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y) || 1,
+      cx: (pts[0].x + pts[1].x) / 2 - rect.left,
+      cy: (pts[0].y + pts[1].y) / 2 - rect.top,
+    };
+  }
+
   function onCanvasPointerDown(e) {
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activePointers.size === 2 && canvasEl) {
+      // Two fingers: pinch-zoom and pan together; cancel any single-finger drag.
+      pinch = pinchState();
+      draggingCanvas = false;
+      draggingNode = null;
+      didDrag = true;
+      return;
+    }
     if (e.target.closest('[data-node-id]')) return;
     draggingCanvas = true;
     didDrag = false;
@@ -884,6 +925,13 @@
 
   function onNodePointerDown(e, nodeId) {
     e.stopPropagation();
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activePointers.size === 2 && canvasEl) {
+      pinch = pinchState();
+      draggingNode = null;
+      didDrag = true;
+      return;
+    }
     draggingNode = nodeId;
     didDrag = false;
     pointerDownPos = { x: e.clientX, y: e.clientY };
@@ -891,6 +939,14 @@
   }
 
   function onPointerMove(e) {
+    if (activePointers.has(e.pointerId)) activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (pinch && activePointers.size >= 2) {
+      const now = pinchState();
+      zoomAt(now.dist / pinch.dist, now.cx, now.cy);
+      pan = { x: pan.x + (now.cx - pinch.cx), y: pan.y + (now.cy - pinch.cy) };
+      pinch = now;
+      return;
+    }
     if (draggingCanvas || draggingNode) {
       const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
       if (dist > 4) didDrag = true;
@@ -921,7 +977,14 @@
     };
   }
 
-  function onPointerUp() {
+  function onPointerUp(e) {
+    if (e) activePointers.delete(e.pointerId);
+    if (pinch) {
+      if (activePointers.size < 2) pinch = null;
+      draggingCanvas = false;
+      draggingNode = null;
+      return;
+    }
     if (draggingCanvas && !didDrag) {
       selectedId = null;
       pathTargetId = '';
@@ -994,7 +1057,7 @@
   });
 </script>
 
-<svelte:window onpointermove={onPointerMove} onpointerup={onPointerUp} />
+<svelte:window onpointermove={onPointerMove} onpointerup={onPointerUp} onpointercancel={onPointerUp} />
 
 <div class="shell" class:present={PRESENT}>
   <header class="topbar">
@@ -1039,6 +1102,10 @@
         placeholder="Search symbol or file..."
         bind:value={search}
       />
+      <button class="more-btn" aria-expanded={moreOpen} onclick={() => (moreOpen = !moreOpen)}>
+        {moreOpen ? 'Less' : 'More'}
+      </button>
+      <div class="more" class:open={moreOpen}>
       <select bind:value={langFilter}>
         <option value="all">All Languages</option>
         <option value="python">Python</option>
@@ -1092,6 +1159,7 @@
           {loading ? 'Scanning...' : 'Rescan'}
         </button>
       {/if}
+      </div>
     </div>
   </header>
 
@@ -1412,6 +1480,8 @@
                 onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') selectNode(node); }}
               >
                 <title>{node.file} :: {node.name} (L{node.start_line}-{node.end_line})</title>
+                <!-- invisible 24px-radius hit area: easy to tap on phones without bigger dots -->
+                <circle r={Math.max(24, 18 / zoom)} fill="rgba(0,0,0,0)" />
                 <circle
                   r={isSel ? 16 : 11 + Math.min(8, node.fan_in + node.fan_out)}
                   fill={isSeed ? '#450a0a' : isUp ? '#451a03' : '#0f172a'}
@@ -1427,12 +1497,18 @@
             {/each}
           </g>
         </svg>
+        <div class="zoom-ctl" aria-label="Zoom">
+          <button onclick={() => zoomButton(1.25)} aria-label="Zoom in">+</button>
+          <button onclick={() => zoomButton(0.8)} aria-label="Zoom out">−</button>
+          <button onclick={() => fitToView(visibleNodes)} aria-label="Fit to screen">⤢</button>
+        </div>
       {/if}
     </div>
 
     <aside class="inspector">
       {#if selectedNode}
         <div class="insp-header">
+          <button class="sheet-close" aria-label="Close details" onclick={() => { selectedId = null; snippet = null; focusOnly = false; }}>×</button>
           <span class="badge" style:background={LANG_COLORS[selectedNode.language] || '#475569'}>
             {selectedNode.language}
           </span>
@@ -2184,5 +2260,146 @@
   .start-btn span {
     font-size: 0.76rem;
     color: #94a3b8;
+  }
+
+  .canvas-wrap {
+    touch-action: none;
+  }
+  .zoom-ctl {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    z-index: 5;
+  }
+  .zoom-ctl button {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    border: 1px solid #1e293b;
+    background: rgba(15, 23, 42, 0.92);
+    color: #e2e8f0;
+    font-size: 1.05rem;
+    cursor: pointer;
+  }
+  .zoom-ctl button:hover,
+  .zoom-ctl button:focus-visible {
+    border-color: #38bdf8;
+    outline: none;
+  }
+  .more {
+    display: contents;
+  }
+  .more-btn,
+  .sheet-close {
+    display: none;
+  }
+
+  /* Phones: one compact header row, options behind "More", details in a bottom sheet. */
+  @media (max-width: 900px) {
+    .stats .health,
+    .stats .warn {
+      order: -1;
+    }
+    .topbar {
+      gap: 0.4rem;
+      padding: 0.45rem 0.6rem;
+    }
+    .root-path {
+      max-width: 60vw;
+    }
+    .stats {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      scrollbar-width: none;
+      font-size: 0.7rem;
+    }
+    .controls {
+      gap: 0.4rem;
+    }
+    .controls .seg button,
+    .controls input[type='search'],
+    .more-btn,
+    .more button,
+    .more select,
+    .more .made-with,
+    .tabs button {
+      min-height: 38px;
+    }
+    .more-btn {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 0.8rem;
+    }
+    .more {
+      display: none;
+    }
+    .more.open {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      width: 100%;
+    }
+    .more .toggle {
+      min-height: 38px;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0 0.4rem;
+    }
+    .more .toggle input {
+      width: 20px;
+      height: 20px;
+    }
+    .canvas-wrap {
+      height: 64vh;
+    }
+    .list-btn {
+      min-height: 40px;
+    }
+    .chip {
+      min-height: 32px;
+    }
+    .drill-btn,
+    .full-sel {
+      min-height: 40px;
+    }
+    a.drill-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .node-label {
+      font-size: 12px;
+    }
+    .inspector:not(:has(.empty-insp)) {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      max-height: 55vh;
+      z-index: 30;
+      border-top: 1px solid #1e3a5f;
+      border-radius: 16px 16px 0 0;
+      box-shadow: 0 -12px 40px rgba(0, 0, 0, 0.55);
+      padding-bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px));
+    }
+    .sheet-close {
+      display: block;
+      position: sticky;
+      top: 0;
+      margin-left: auto;
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      border: 1px solid #1e293b;
+      background: #0f172a;
+      color: #e2e8f0;
+      font-size: 1.4rem;
+      line-height: 1;
+      float: right;
+    }
   }
 </style>

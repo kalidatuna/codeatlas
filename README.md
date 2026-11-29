@@ -101,6 +101,7 @@ A 3,000-file repository has tens of thousands of functions; drawing all of them 
 - **Blast radius that stays readable**: the closest 80 callers are drawn, the rest are listed, and a "where it lands" summary shows which folders take the hit.
 - **"Start here" panel** with the busiest function, the first circular dependency and the unreferenced list one click away.
 - Fast: on Django (44,000 symbols, 58,000 call edges) clicks respond in under 0.4 s and the static demo transfers ~1.4 MB.
+- Works on phones: pinch-to-zoom, a compact header and a details bottom sheet, with finger-sized tap targets.
 
 ![Focus mode on Django's ValidationError: callers in columns, blast radius in red](https://raw.githubusercontent.com/kutyfuty/codeatlas/main/docs/screenshot-focus-django.jpg)
 
@@ -179,7 +180,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: kutyfuty/codeatlas@v0.7.1
+      - uses: kutyfuty/codeatlas@v0.7.2
         with:
           baseline-only: "true"
           comment-on-pr: "true"

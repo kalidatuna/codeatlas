@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.2 (2026-11-29)
+
+**Phones and tablets** (checked on iPhone SE, iPhone 13, Pixel 7, Galaxy S9+, iPad Mini)
+- Pinch-to-zoom and two-finger pan on the graph; on-screen zoom in / out / fit buttons on every device.
+- Compact header: one row with view switch, search and a "More" menu for the other options (header height 203 → 121 px on an iPhone 13).
+- Selecting a node opens the details as a bottom sheet with a close button; the focus graph is fitted into the visible area above it.
+- Every tap target is at least 32 px (was 107 smaller ones); node hit areas stay finger-sized at any zoom level.
+
 ## 0.7.1 (2026-11-29)
 
 - New: `--ignore PATTERN` (repeatable) on `scan`, `serve`, `export`, `impact`, `check`, `diff` and `mcp`, plus `[scan] ignore = [...]` in `.codeatlas.toml`. Patterns also apply to git baselines and to rescans in `serve` and `mcp`. Thanks @tondad80-dev for the first community contribution (#13)!
